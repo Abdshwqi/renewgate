@@ -1,0 +1,8 @@
+{
+  "policy_version": "v1.0.0",
+  "renewal_window_hours": 72,
+  "post_renewal_usage_limit": 3,
+  "usage_data_freshness_minutes": 15,
+  "max_auto_refund_cents": 10000,
+  "max_prior_refunds_12m": 1
+}

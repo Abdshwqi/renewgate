@@ -1,0 +1,217 @@
+"""Deterministic, fail-closed renewal refund eligibility engine.
+
+Zero I/O, zero randomness, zero LLM calls. Every rule is always evaluated so
+``rule_results`` is complete for auditability; the final verdict is chosen by a
+strict tiered precedence.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import timedelta
+from typing import Callable
+
+from engine.canonical import canonical_json
+from engine.models import (
+    EligibilityVerdict,
+    EngineInput,
+    PolicyConfig,
+    RefundEvaluationRequest,
+    RuleEffect,
+    RuleResult,
+    Verdict,
+)
+
+# Canonical rule order (also the order of ``rule_results``).
+RULE_ORDER: tuple[str, ...] = (
+    "OPEN_DISPUTE_DETECTED",
+    "TIMESTAMP_ANOMALY",
+    "CURRENCY_MISMATCH",
+    "RENEWAL_WINDOW_EXCEEDED",
+    "PRIOR_REFUND_IN_CYCLE",
+    "USAGE_TIMESTAMP_ANOMALY",
+    "STALE_OR_MISSING_USAGE",
+    "REPEAT_REFUND_LIMIT_EXCEEDED",
+    "AMOUNT_EXCEEDS_AUTO_LIMIT",
+    "POST_RENEWAL_USAGE_EXCEEDED",
+)
+
+RULE_EFFECTS: dict[str, RuleEffect] = {
+    "OPEN_DISPUTE_DETECTED": "ESCALATE_TO_HUMAN",
+    "TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",
+    "CURRENCY_MISMATCH": "ESCALATE_TO_HUMAN",
+    "RENEWAL_WINDOW_EXCEEDED": "AUTO_DENY",
+    "PRIOR_REFUND_IN_CYCLE": "AUTO_DENY",
+    "USAGE_TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",
+    "STALE_OR_MISSING_USAGE": "ESCALATE_TO_HUMAN",
+    "REPEAT_REFUND_LIMIT_EXCEEDED": "ESCALATE_TO_HUMAN",
+    "AMOUNT_EXCEEDS_AUTO_LIMIT": "ESCALATE_TO_HUMAN",
+    "POST_RENEWAL_USAGE_EXCEEDED": "AUTO_DENY",
+}
+
+TIER1_ESCALATE = frozenset({"OPEN_DISPUTE_DETECTED", "TIMESTAMP_ANOMALY", "CURRENCY_MISMATCH"})
+TIER2_DENY = frozenset({"RENEWAL_WINDOW_EXCEEDED", "PRIOR_REFUND_IN_CYCLE"})
+TIER3_ESCALATE = frozenset(
+    {
+        "STALE_OR_MISSING_USAGE",
+        "USAGE_TIMESTAMP_ANOMALY",
+        "REPEAT_REFUND_LIMIT_EXCEEDED",
+        "AMOUNT_EXCEEDS_AUTO_LIMIT",
+    }
+)
+TIER4_DENY = frozenset({"POST_RENEWAL_USAGE_EXCEEDED"})
+
+USAGE_SIGNAL_FIELDS: tuple[str, ...] = ("post_renewal_usage_events", "usage_synced_at")
+
+_Check = Callable[[EngineInput, PolicyConfig], "str | None"]
+
+
+def _open_dispute(r: EngineInput, p: PolicyConfig) -> str | None:
+    if r.has_open_dispute is True:
+        return "Open Stripe dispute on this customer/charge; refund must be handled by a human."
+    return None
+
+
+def _timestamp_anomaly(r: EngineInput, p: PolicyConfig) -> str | None:
+    if r.requested_at < r.renewal_paid_at:
+        return (
+            f"requested_at ({r.requested_at.isoformat()}) precedes renewal_paid_at "
+            f"({r.renewal_paid_at.isoformat()})."
+        )
+    return None
+
+
+def _currency_mismatch(r: EngineInput, p: PolicyConfig) -> str | None:
+    if r.currency.lower() != "usd":
+        return f"Currency '{r.currency}' is not 'usd'; only USD renewals are auto-decided."
+    return None
+
+
+def _renewal_window(r: EngineInput, p: PolicyConfig) -> str | None:
+    delta = r.requested_at - r.renewal_paid_at
+    if delta > timedelta(hours=p.renewal_window_hours):
+        hours = delta.total_seconds() / 3600
+        return f"Refund requested {hours:.2f}h after renewal; window is {p.renewal_window_hours}h."
+    return None
+
+
+def _prior_refund_in_cycle(r: EngineInput, p: PolicyConfig) -> str | None:
+    if r.prior_refund_in_cycle is True:
+        return "A refund was already issued for this billing cycle."
+    return None
+
+
+def _usage_timestamp_anomaly(r: EngineInput, p: PolicyConfig) -> str | None:
+    if r.usage_synced_at is not None and r.usage_synced_at > r.requested_at:
+        return (
+            f"usage_synced_at ({r.usage_synced_at.isoformat()}) is after requested_at "
+            f"({r.requested_at.isoformat()})."
+        )
+    return None
+
+
+def _stale_or_missing_usage(r: EngineInput, p: PolicyConfig) -> str | None:
+    missing = [name for name in USAGE_SIGNAL_FIELDS if getattr(r, name) is None]
+    if missing:
+        return f"Missing usage signal(s): {', '.join(missing)}."
+    assert r.usage_synced_at is not None  # narrowed by the missing check
+    age = r.requested_at - r.usage_synced_at
+    if age > timedelta(minutes=p.usage_data_freshness_minutes):
+        minutes = age.total_seconds() / 60
+        return (
+            f"Usage data is {minutes:.1f} min old at request time; freshness limit is "
+            f"{p.usage_data_freshness_minutes} min."
+        )
+    return None
+
+
+def _repeat_refund_limit(r: EngineInput, p: PolicyConfig) -> str | None:
+    if r.prior_refunds_last_12m > p.max_prior_refunds_12m:
+        return (
+            f"{r.prior_refunds_last_12m} refunds in the last 12 months exceeds the limit of "
+            f"{p.max_prior_refunds_12m}."
+        )
+    return None
+
+
+def _amount_limit(r: EngineInput, p: PolicyConfig) -> str | None:
+    if r.amount_cents > p.max_auto_refund_cents:
+        return f"Amount {r.amount_cents} cents exceeds auto-refund limit of {p.max_auto_refund_cents} cents."
+    return None
+
+
+def _post_renewal_usage(r: EngineInput, p: PolicyConfig) -> str | None:
+    if r.post_renewal_usage_events is not None and r.post_renewal_usage_events > p.post_renewal_usage_limit:
+        return (
+            f"{r.post_renewal_usage_events} post-renewal usage events exceeds the limit of "
+            f"{p.post_renewal_usage_limit}."
+        )
+    return None
+
+
+RULE_CHECKS: dict[str, _Check] = {
+    "OPEN_DISPUTE_DETECTED": _open_dispute,
+    "TIMESTAMP_ANOMALY": _timestamp_anomaly,
+    "CURRENCY_MISMATCH": _currency_mismatch,
+    "RENEWAL_WINDOW_EXCEEDED": _renewal_window,
+    "PRIOR_REFUND_IN_CYCLE": _prior_refund_in_cycle,
+    "USAGE_TIMESTAMP_ANOMALY": _usage_timestamp_anomaly,
+    "STALE_OR_MISSING_USAGE": _stale_or_missing_usage,
+    "REPEAT_REFUND_LIMIT_EXCEEDED": _repeat_refund_limit,
+    "AMOUNT_EXCEEDS_AUTO_LIMIT": _amount_limit,
+    "POST_RENEWAL_USAGE_EXCEEDED": _post_renewal_usage,
+}
+
+
+def to_engine_input(request: RefundEvaluationRequest | EngineInput) -> EngineInput:
+    """Promote a validated boundary DTO to the strict layer-2 engine model."""
+    if isinstance(request, EngineInput):
+        return request
+    if isinstance(request, RefundEvaluationRequest):
+        return EngineInput.from_request(request)
+    raise TypeError("evaluate() requires a RefundEvaluationRequest or EngineInput")
+
+
+def compute_decision_id(policy_version: str, engine_input: EngineInput) -> str:
+    payload = canonical_json(engine_input.model_dump(mode="python"))
+    digest = hashlib.sha256(f"{policy_version}|{engine_input.ticket_id}|{payload}".encode()).hexdigest()
+    return "dec_" + digest[:24]
+
+
+def select_verdict(triggered: set[str]) -> Verdict:
+    """Strict 5-tier precedence."""
+    if triggered & TIER1_ESCALATE:
+        return "ESCALATE_TO_HUMAN"
+    if triggered & TIER2_DENY:
+        return "AUTO_DENY"
+    if triggered & TIER3_ESCALATE:
+        return "ESCALATE_TO_HUMAN"
+    if triggered & TIER4_DENY:
+        return "AUTO_DENY"
+    return "AUTO_APPROVE"
+
+
+def evaluate(request: RefundEvaluationRequest | EngineInput, policy: PolicyConfig) -> EligibilityVerdict:
+    """Evaluate one renewal refund request. Pure and deterministic."""
+    if not isinstance(policy, PolicyConfig):
+        raise TypeError("evaluate() requires a PolicyConfig")
+    engine_input = to_engine_input(request)
+
+    rule_results: list[RuleResult] = []
+    triggered: set[str] = set()
+    for code in RULE_ORDER:
+        reason = RULE_CHECKS[code](engine_input, policy)
+        hit = reason is not None
+        if hit:
+            triggered.add(code)
+        rule_results.append(RuleResult(rule_code=code, triggered=hit, effect=RULE_EFFECTS[code], reason=reason))
+
+    missing_signals = [name for name in USAGE_SIGNAL_FIELDS if getattr(engine_input, name) is None]
+
+    return EligibilityVerdict(
+        decision_id=compute_decision_id(policy.policy_version, engine_input),
+        verdict=select_verdict(triggered),
+        policy_version=policy.policy_version,
+        rule_results=rule_results,
+        missing_signals=missing_signals,
+    )
