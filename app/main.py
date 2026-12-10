@@ -65,6 +65,7 @@ from integrations.stripe_gateway import (
 )
 from ledger import (
     DecisionNotFoundError,
+    DefaultTenantConfigError,
     LedgerIntegrityError,
     PolicyNotFoundError,
     PolicyVersionConflictError,
@@ -173,7 +174,7 @@ def create_app(
             seed_policy=seed_policy,
             escalation_webhook_url=settings.escalation_webhook_url,
         )
-    except SecretEncryptionError as exc:
+    except (SecretEncryptionError, DefaultTenantConfigError) as exc:
         raise ConfigurationError(str(exc)) from exc
 
     # Each API key gets its own budget, so one noisy key (say an AI agent's evaluator key)
@@ -195,9 +196,12 @@ def create_app(
 
     injected_gateway: StripeGateway | None = stripe_gateway
     default_gateway: StripeGateway | None = injected_gateway
-    if default_gateway is None and settings.stripe_api_key:
+    # The default tenant's key may have been set by the environment or by
+    # PATCH /v1/admin/tenants/default; the ledger holds whichever came last.
+    default_stripe_key = ledger.get_tenant_runtime_secrets("default").get("stripe_api_key")
+    if default_gateway is None and default_stripe_key:
         default_gateway = HttpStripeGateway(
-            settings.stripe_api_key,
+            default_stripe_key,
             api_base=settings.stripe_api_base,
         )
 
@@ -625,6 +629,18 @@ def create_app(
                 status_code=400,
                 detail="execution_mode='live' tenants require RENEWGATE_REQUIRE_AUTH=true",
             )
+        # Going live moves real money, so it is the platform operator's call. A tenant's own
+        # admin can always step back to shadow or decision_only, but never forward to live.
+        if "execution_mode" in request.model_fields_set and request.execution_mode == "live" and not principal.is_master:
+            try:
+                current_mode = ledger.get_tenant(tid).execution_mode
+            except TenantNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=f"unknown tenant_id: {tid}") from exc
+            if current_mode != "live":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only platform master credentials may switch a tenant to execution_mode='live'",
+                )
         try:
             updated = ledger.update_tenant(tid, request)
         except TenantNotFoundError as exc:

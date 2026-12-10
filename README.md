@@ -98,7 +98,7 @@ Set `RENEWGATE_MCP_REQUESTER_CUSTOMER_ID` and/or `RENEWGATE_MCP_REQUESTER_EMAIL`
 | `RENEWGATE_DATABASE_URL` | — | `postgresql://...` enables multi-worker `PostgresLedger` with `FOR UPDATE` per-tenant locking. |
 | `RENEWGATE_DB_PATH` | `<project_root>/renewgate.db` | SQLite WAL ledger used when `RENEWGATE_DATABASE_URL` is unset (auto-migrates legacy DBs). |
 | `RENEWGATE_POLICY_PATH` | `<project_root>/policy/v1.0.0.json` | Seed policy for `default` tenant (`policy/v1.1.0.json` includes `usd`/`eur`/`gbp` + `monthly`/`annual`). |
-| `RENEWGATE_EXECUTION_MODE` | `decision_only` | Default tenant mode: `decision_only`, `shadow`, or `live`. |
+| `RENEWGATE_EXECUTION_MODE` | `decision_only` | Default tenant mode: `decision_only`, `shadow`, or `live`. For the default tenant, this and the Stripe and escalation variables follow "whichever change came last": a value changed through `PATCH /v1/admin/tenants/default` survives restarts until you change that variable; removing a variable clears the value only if it is still the one the variable set. A `live` default tenant whose Stripe key would be removed refuses to start. |
 | `RENEWGATE_REQUIRE_AUTH` | `true` | Requires master or tenant `X-API-Key` on all `/v1/*` routes (except Stripe webhooks). `false` is for local dev only and is refused in `live` mode. |
 | `RENEWGATE_API_KEY` | — | Platform master key (required when `RENEWGATE_REQUIRE_AUTH=true`; the `.env.example` placeholder is refused). |
 | `RENEWGATE_MAX_REQUEST_AGE_MINUTES` | `15` | How far a caller-supplied `requested_at` may lag server time before triggering a Tier-1 `TIMESTAMP_ANOMALY` human escalation in the ledger. |
@@ -119,7 +119,7 @@ Set `RENEWGATE_MCP_REQUESTER_CUSTOMER_ID` and/or `RENEWGATE_MCP_REQUESTER_EMAIL`
 | `GET /` | Public | Bilingual (EN / AR) commercial landing page & interactive annual ROI calculator. |
 | `POST /v1/admin/tenants` | Master `admin` | Provision an isolated SaaS tenant with execution mode, Stripe credentials, escalation webhook, and initial policy. |
 | `GET /v1/admin/tenants` | `admin` | List tenants (all for master key; self for tenant admin). |
-| `PATCH /v1/admin/tenants/{tid}` | `admin` | Graduate a tenant (`decision_only` -> `shadow` -> `live`), rotate Stripe secrets, or configure Slack/HTTPS escalation webhooks. |
+| `PATCH /v1/admin/tenants/{tid}` | `admin` | Graduate a tenant (`decision_only` -> `shadow` -> `live`), rotate Stripe secrets, or configure Slack/HTTPS escalation webhooks. Only the master key can switch a tenant to `live`; a tenant's own admin can always step back to `shadow` or `decision_only`. Only the fields sent are changed. |
 | `GET /v1/admin/tenants/{tid}/escalation-signing-secret` | `admin` (own tenant) | The secret the tenant's generic escalation webhook verifies `X-RenewGate-Signature` with. |
 | `POST /v1/admin/tenants/{tid}/keys` | `admin` | Issue a scoped `admin`, `evaluator`, `telemetry`, `reviewer`, or `auditor` API key (raw key shown once). |
 | `DELETE /v1/admin/keys/{key_id}` | `admin` | Immediately revoke an API key. |

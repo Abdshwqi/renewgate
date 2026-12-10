@@ -110,6 +110,13 @@ CREATE TABLE IF NOT EXISTS tenants (
     created_at             TEXT NOT NULL
 );
 
+-- What the environment said about the default tenant at the last startup (one-way
+-- fingerprints), so a restart applies only values the operator changed there.
+CREATE TABLE IF NOT EXISTS default_tenant_env (
+    setting     TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tenant_api_keys (
     key_id     TEXT PRIMARY KEY,
     tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
@@ -263,6 +270,74 @@ class ChainVerification:
 
     def __bool__(self) -> bool:  # pragma: no cover - convenience
         return self.valid
+
+
+DEFAULT_TENANT_ENV_SETTINGS: tuple[str, ...] = (
+    "execution_mode",
+    "stripe_api_key",
+    "stripe_webhook_secret",
+    "escalation_webhook_url",
+)
+DEFAULT_TENANT_ENV_UPSERT_SQL = (
+    "INSERT INTO default_tenant_env (setting, fingerprint) VALUES ({p}, {p}) "
+    "ON CONFLICT (setting) DO UPDATE SET fingerprint = excluded.fingerprint"
+)
+
+
+def env_setting_fingerprint(setting: str, value: str | None) -> str:
+    """One-way fingerprint of an environment value, used only to notice that it changed."""
+    if value is None:
+        return "unset"
+    return hashlib.sha256(f"renewgate:default-tenant-env:v1:{setting}:{value}".encode("utf-8")).hexdigest()
+
+
+class DefaultTenantConfigError(ValueError):
+    """The environment and the stored default tenant cannot be reconciled safely."""
+
+
+def default_tenant_env_changes(
+    env: dict[str, str | None],
+    recorded: dict[str, str],
+    current: dict[str, str | None],
+) -> dict[str, str | None]:
+    """What to write to the default tenant at this startup: whichever change came last wins.
+
+    ``env`` is what the environment says now, ``recorded`` the fingerprints of what it said at
+    the last startup, ``current`` the tenant's stored (decrypted) values.
+
+    * Variable unchanged since the last startup: keep the stored value, which may have been
+      changed through ``PATCH /v1/admin/tenants/default``.
+    * Variable set to a new value: write it.
+    * Variable removed: clear the stored value only if it is still the one the variable set;
+      a value changed through PATCH since then stays.
+    """
+    unknown = set(env) - set(DEFAULT_TENANT_ENV_SETTINGS)
+    if unknown:
+        raise ValueError(f"not a default-tenant environment setting: {sorted(unknown)}")
+    changes: dict[str, str | None] = {}
+    for setting, value in env.items():
+        last = recorded.get(setting)
+        if last == env_setting_fingerprint(setting, value):
+            continue
+        if value is not None:
+            changes[setting] = value
+        elif last is not None and env_setting_fingerprint(setting, current.get(setting)) == last:
+            changes[setting] = None
+
+    final_mode = changes.get("execution_mode", current.get("execution_mode"))
+    final_key = changes["stripe_api_key"] if "stripe_api_key" in changes else current.get("stripe_api_key")
+    if final_mode == "live" and not final_key:
+        if env.get("stripe_api_key"):
+            # The environment switched to live (which requires its key) after the stored key
+            # was cleared through PATCH: use the environment's key.
+            changes["stripe_api_key"] = env["stripe_api_key"]
+        else:
+            raise DefaultTenantConfigError(
+                "the default tenant is in execution_mode='live' but RENEWGATE_STRIPE_API_KEY, which "
+                "supplied its Stripe key, was removed; set the key again, or switch the tenant out of "
+                "live (PATCH /v1/admin/tenants/default) before removing it"
+            )
+    return changes
 
 
 def genesis_hash_for_tenant(tenant_id: str = "default") -> str:
@@ -466,21 +541,36 @@ class Ledger:
         seed_policy: PolicyConfig,
         escalation_webhook_url: str | None = None,
     ) -> None:
-        enc_sk = self._secret_box.encrypt(stripe_api_key, tenant_id="default")
-        enc_wh = self._secret_box.encrypt(stripe_webhook_secret, tenant_id="default")
+        """Apply the environment to the default tenant; see ``default_tenant_env_changes``."""
+        env = {
+            "execution_mode": execution_mode,
+            "stripe_api_key": stripe_api_key,
+            "stripe_webhook_secret": stripe_webhook_secret,
+            "escalation_webhook_url": escalation_webhook_url,
+        }
         with self._write_txn() as conn:
-            if escalation_webhook_url is not None:
-                enc_esc = self._secret_box.encrypt(escalation_webhook_url, tenant_id="default")
+            recorded = {
+                row["setting"]: row["fingerprint"]
+                for row in conn.execute("SELECT setting, fingerprint FROM default_tenant_env").fetchall()
+            }
+            row = conn.execute(
+                "SELECT execution_mode, stripe_api_key, stripe_webhook_secret, escalation_webhook_url "
+                "FROM tenants WHERE tenant_id = 'default'"
+            ).fetchone()
+            current = {
+                setting: row[setting]
+                if setting == "execution_mode"
+                else self._secret_box.decrypt(row[setting], tenant_id="default")
+                for setting in DEFAULT_TENANT_ENV_SETTINGS
+            }
+            changes = default_tenant_env_changes(env, recorded, current)
+            for setting, value in changes.items():
+                stored = value if setting == "execution_mode" else self._secret_box.encrypt(value, tenant_id="default")
+                conn.execute(f"UPDATE tenants SET {setting} = ? WHERE tenant_id = 'default'", (stored,))
+            for setting, value in env.items():
                 conn.execute(
-                    "UPDATE tenants SET execution_mode = ?, stripe_api_key = ?, stripe_webhook_secret = ?, "
-                    "escalation_webhook_url = ? WHERE tenant_id = 'default'",
-                    (execution_mode, enc_sk, enc_wh, enc_esc),
-                )
-            else:
-                conn.execute(
-                    "UPDATE tenants SET execution_mode = ?, stripe_api_key = ?, stripe_webhook_secret = ? "
-                    "WHERE tenant_id = 'default'",
-                    (execution_mode, enc_sk, enc_wh),
+                    DEFAULT_TENANT_ENV_UPSERT_SQL.format(p="?"),
+                    (setting, env_setting_fingerprint(setting, value)),
                 )
             self._seed_policy_in_txn(conn, "default", seed_policy)
 

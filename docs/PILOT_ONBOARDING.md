@@ -55,11 +55,11 @@ curl -X POST https://<your-host>/v1/admin/tenants \
 During `shadow` mode, every `AUTO_APPROVE` decision logs `actual_stripe_status = "not_executed"` in the hash-chained reconciliation ledger without moving money.
 
 ### Stage C — Week 2+: Graduate Tenant to `live` Mode (`PATCH`)
-Once the customer signs off on 7 days of Shadow decisions, graduate their tenant to `live` with zero downtime or key re-issuance:
+Once the customer signs off on 7 days of Shadow decisions, graduate their tenant to `live` with zero downtime or key re-issuance. Only the platform master key can do this; the customer's own `admin` key can rotate secrets and step back to `shadow` or `decision_only` at any time, but never switch to `live` itself:
 
 ```bash
 curl -X PATCH https://<your-host>/v1/admin/tenants/acme_saas \
-  -H "X-API-Key: <PLATFORM_MASTER_OR_TENANT_ADMIN_KEY>" \
+  -H "X-API-Key: <PLATFORM_MASTER_KEY>" \
   -H "Content-Type: application/json" \
   -d '{"execution_mode": "live"}'
 ```

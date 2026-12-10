@@ -42,6 +42,10 @@ from engine.models import (
 )
 from ledger.store import (
     COUNTED_IN_METRICS_SQL,
+    DEFAULT_TENANT_ENV_SETTINGS,
+    DEFAULT_TENANT_ENV_UPSERT_SQL,
+    default_tenant_env_changes,
+    env_setting_fingerprint,
     GENESIS_HASH,
     LEDGER_RECORD_COLUMNS,
     RECONCILIATION_HASHED_COLUMNS,
@@ -78,6 +82,12 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
         stripe_webhook_secret  TEXT,
         escalation_webhook_url TEXT,
         created_at             TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS default_tenant_env (
+        setting     TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL
     )
     """,
     """
@@ -381,21 +391,36 @@ class PostgresLedger:
         seed_policy: PolicyConfig,
         escalation_webhook_url: str | None = None,
     ) -> None:
-        enc_sk = self._secret_box.encrypt(stripe_api_key, tenant_id="default")
-        enc_wh = self._secret_box.encrypt(stripe_webhook_secret, tenant_id="default")
+        """Apply the environment to the default tenant; see ``default_tenant_env_changes``."""
+        env = {
+            "execution_mode": execution_mode,
+            "stripe_api_key": stripe_api_key,
+            "stripe_webhook_secret": stripe_webhook_secret,
+            "escalation_webhook_url": escalation_webhook_url,
+        }
         with self._write_txn() as cur:
-            if escalation_webhook_url is not None:
-                enc_esc = self._secret_box.encrypt(escalation_webhook_url, tenant_id="default")
+            cur.execute("SELECT setting, fingerprint FROM default_tenant_env")
+            recorded = {row["setting"]: row["fingerprint"] for row in cur.fetchall()}
+            cur.execute(
+                "SELECT execution_mode, stripe_api_key, stripe_webhook_secret, escalation_webhook_url "
+                "FROM tenants WHERE tenant_id = %s",
+                ("default",),
+            )
+            row = cur.fetchone()
+            current = {
+                setting: row[setting]
+                if setting == "execution_mode"
+                else self._secret_box.decrypt(row[setting], tenant_id="default")
+                for setting in DEFAULT_TENANT_ENV_SETTINGS
+            }
+            changes = default_tenant_env_changes(env, recorded, current)
+            for setting, value in changes.items():
+                stored = value if setting == "execution_mode" else self._secret_box.encrypt(value, tenant_id="default")
+                cur.execute(f"UPDATE tenants SET {setting} = %s WHERE tenant_id = %s", (stored, "default"))
+            for setting, value in env.items():
                 cur.execute(
-                    "UPDATE tenants SET execution_mode = %s, stripe_api_key = %s, stripe_webhook_secret = %s, "
-                    "escalation_webhook_url = %s WHERE tenant_id = %s",
-                    (execution_mode, enc_sk, enc_wh, enc_esc, "default"),
-                )
-            else:
-                cur.execute(
-                    "UPDATE tenants SET execution_mode = %s, stripe_api_key = %s, stripe_webhook_secret = %s "
-                    "WHERE tenant_id = %s",
-                    (execution_mode, enc_sk, enc_wh, "default"),
+                    DEFAULT_TENANT_ENV_UPSERT_SQL.format(p="%s"),
+                    (setting, env_setting_fingerprint(setting, value)),
                 )
             self._seed_policy_in_txn(cur, "default", seed_policy)
 

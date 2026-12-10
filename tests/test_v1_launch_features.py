@@ -142,18 +142,27 @@ def test_tenant_patch_lifecycle_graduation_rbac_and_encryption_at_rest(tmp_path:
             == 403
         )
 
-        # 4. Tenant's own admin sets Stripe key + Slack webhook and graduates to live
-        graduated = client.patch(
+        # 4. Tenant's own admin sets Stripe key + Slack webhook, but cannot graduate itself to live
+        tenant_settings = {
+            "display_name": "Acme Production Inc.",
+            "stripe_api_key": "sk_test_acme_live_secret",
+            "stripe_webhook_secret": "whsec_acme_secret",
+            "escalation_webhook_url": "https://hooks.slack.com/services/T111/B222/secrettoken",
+        }
+        self_graduation = client.patch(
             "/v1/admin/tenants/acme",
             headers={"X-API-Key": acme_admin},
-            json={
-                "display_name": "Acme Production Inc.",
-                "execution_mode": "live",
-                "stripe_api_key": "sk_test_acme_live_secret",
-                "stripe_webhook_secret": "whsec_acme_secret",
-                "escalation_webhook_url": "https://hooks.slack.com/services/T111/B222/secrettoken",
-            },
+            json={**tenant_settings, "execution_mode": "live"},
         )
+        assert self_graduation.status_code == 403
+        assert client.get("/v1/admin/tenants", headers={"X-API-Key": acme_admin}).json()[0]["execution_mode"] == "decision_only"
+
+        configured = client.patch("/v1/admin/tenants/acme", headers={"X-API-Key": acme_admin}, json=tenant_settings)
+        assert configured.status_code == 200, configured.text
+        assert configured.json()["execution_mode"] == "decision_only"
+
+        # The platform operator graduates the tenant to live
+        graduated = client.patch("/v1/admin/tenants/acme", headers=master_headers, json={"execution_mode": "live"})
         assert graduated.status_code == 200, graduated.text
         body = graduated.json()
         assert body["display_name"] == "Acme Production Inc."
@@ -170,6 +179,14 @@ def test_tenant_patch_lifecycle_graduation_rbac_and_encryption_at_rest(tmp_path:
             ).fetchone()
         assert all(is_encrypted_envelope(col) for col in row)
 
+        # Re-sending the current live mode is harmless for the tenant's admin
+        assert (
+            client.patch(
+                "/v1/admin/tenants/acme", headers={"X-API-Key": acme_admin}, json={"execution_mode": "live"}
+            ).status_code
+            == 200
+        )
+
         # 5. Cannot clear stripe_api_key while remaining in live mode
         clear_in_live = client.patch(
             "/v1/admin/tenants/acme",
@@ -178,7 +195,7 @@ def test_tenant_patch_lifecycle_graduation_rbac_and_encryption_at_rest(tmp_path:
         )
         assert clear_in_live.status_code == 400
 
-        # Downgrading to shadow + clearing secrets works cleanly
+        # The tenant's own admin can always step back: downgrading to shadow + clearing secrets
         downgraded = client.patch(
             "/v1/admin/tenants/acme",
             headers={"X-API-Key": acme_admin},

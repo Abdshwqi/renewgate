@@ -742,15 +742,18 @@ with tab_admin:
                             value=st.session_state.get("tenant_id", "default"),
                         )
                         upd_mode = st.segmented_control(
-                            "Updated execution mode",
-                            ["decision_only", "shadow", "live"],
-                            default="shadow",
+                            "Execution mode",
+                            ["Keep current", "decision_only", "shadow", "live"],
+                            default="Keep current",
                             required=True,
+                            help="Only the platform master key can switch a tenant to live.",
+                            key="upd_tenant_mode",
                         )
                         upd_sk = st.text_input(
                             "Rotate Stripe API key (leave blank to keep current)",
                             value="",
                             type="password",
+                            key="upd_tenant_stripe_key",
                         )
                         upd_wh = st.text_input(
                             "Rotate Stripe webhook secret (leave blank to keep current)",
@@ -765,28 +768,35 @@ with tab_admin:
                         submit_upd = st.form_submit_button(
                             "Update tenant settings",
                             icon=":material/upgrade:",
+                            key="submit_tenant_update",
                         )
                     if submit_upd:
-                        patch_body: dict[str, Any] = {"execution_mode": upd_mode}
+                        # Send only what was changed, so rotating a secret never resets the mode.
+                        patch_body: dict[str, Any] = {}
+                        if upd_mode != "Keep current":
+                            patch_body["execution_mode"] = upd_mode
                         if upd_sk.strip():
                             patch_body["stripe_api_key"] = upd_sk.strip()
                         if upd_wh.strip():
                             patch_body["stripe_webhook_secret"] = upd_wh.strip()
                         if upd_esc.strip():
                             patch_body["escalation_webhook_url"] = upd_esc.strip()
-                        try:
-                            updated_tenant = api_call(
-                                "PATCH",
-                                f"/v1/admin/tenants/{upd_tid.strip()}",
-                                json=patch_body,
-                            )
-                            st.success(
-                                f"Updated tenant '{updated_tenant['tenant_id']}' → mode={updated_tenant['execution_mode']} "
-                                f"(Stripe key={updated_tenant['stripe_api_key_configured']}, "
-                                f"Escalation alert={updated_tenant['escalation_webhook_configured']})."
-                            )
-                        except (ApiError, httpx.HTTPError) as exc:
-                            st.error(f"Tenant update rejected: {exc}")
+                        if not patch_body:
+                            st.warning("Nothing to update: choose a mode or enter a new value.")
+                        else:
+                            try:
+                                updated_tenant = api_call(
+                                    "PATCH",
+                                    f"/v1/admin/tenants/{upd_tid.strip()}",
+                                    json=patch_body,
+                                )
+                                st.success(
+                                    f"Updated tenant '{updated_tenant['tenant_id']}' → mode={updated_tenant['execution_mode']} "
+                                    f"(Stripe key={updated_tenant['stripe_api_key_configured']}, "
+                                    f"Escalation alert={updated_tenant['escalation_webhook_configured']})."
+                                )
+                            except (ApiError, httpx.HTTPError) as exc:
+                                st.error(f"Tenant update rejected: {exc}")
 
                 with st.form("issue_key_form"):
                     target_tid = st.text_input(
