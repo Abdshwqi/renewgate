@@ -34,7 +34,7 @@ OverrideVerdict = Literal["APPROVED", "REJECTED"]
 StripeRefundStatus = Literal[
     "pending", "requires_action", "succeeded", "failed", "canceled", "not_executed"
 ]
-ApiKeyRole = Literal["admin", "evaluator", "reviewer", "auditor"]
+ApiKeyRole = Literal["admin", "evaluator", "telemetry", "reviewer", "auditor"]
 ExecutionMode = Literal["decision_only", "shadow", "live"]
 
 

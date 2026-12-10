@@ -580,6 +580,34 @@ with tab_stripe:
                 icon=":material/payments:",
             )
 
+        with st.expander("Sync usage telemetry for pilot testing (requires admin or telemetry key)"):
+            with st.form("pilot_usage_sync_form"):
+                u_cus = st.text_input("Stripe customer ID", value="cus_Example")
+                u_count = st.number_input("Post-renewal usage events to record now", min_value=0, max_value=50, value=0)
+                sync_u = st.form_submit_button("Send usage sync (/v1/usage/events)", icon=":material/sync:")
+            if sync_u:
+                now_ts = datetime.now(timezone.utc)
+                events_list = [
+                    {
+                        "event_id": f"pilot_{u_cus.strip()}_{int(now_ts.timestamp())}_{idx}",
+                        "customer_id": u_cus.strip(),
+                        "occurred_at": _iso(now_ts - timedelta(seconds=30 - idx)),
+                        "event_type": "pilot_demo_activity",
+                    }
+                    for idx in range(int(u_count))
+                ]
+                try:
+                    u_res = api_call(
+                        "POST",
+                        "/v1/usage/events",
+                        json={"customer_id": u_cus.strip(), "synced_at": _iso(now_ts), "events": events_list},
+                    )
+                    st.success(
+                        f"Synced usage for '{u_cus.strip()}' ({u_res['inserted_count']} events recorded)."
+                    )
+                except (ApiError, httpx.HTTPError) as exc:
+                    st.error(f"Usage sync rejected: {exc}")
+
         if submit_stripe:
             stripe_req: dict[str, Any] = {
                 "ticket_id": s_ticket.strip(),
@@ -704,7 +732,7 @@ with tab_admin:
                     key_label = st.text_input("API key label", value="Zendesk production bot")
                     key_role = st.segmented_control(
                         "Scoped RBAC role",
-                        ["evaluator", "reviewer", "auditor", "admin"],
+                        ["evaluator", "telemetry", "reviewer", "auditor", "admin"],
                         default="evaluator",
                         required=True,
                     )

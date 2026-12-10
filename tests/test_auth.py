@@ -123,6 +123,27 @@ def test_placeholder_master_key_is_rejected(db_path, placeholder):
         create_app(_settings(db_path, True, placeholder))
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"audit_signing_key": "audit_hmac_replace_with_32_byte_secret"},
+        {"audit_signing_key": "renewgate_pilot_audit_signing_key"},
+        {"stripe_api_key": "sk_test_replace_me"},
+        {"stripe_webhook_secret": "whsec_replace_me"},
+    ],
+)
+def test_placeholder_integration_and_audit_secrets_are_rejected(db_path, kwargs):
+    settings = Settings(
+        require_auth=True,
+        api_key="real_random_master_key",
+        policy_path=DEFAULT_POLICY_PATH,
+        db_path=db_path,
+        **kwargs,
+    )
+    with pytest.raises(ConfigurationError, match="placeholder"):
+        create_app(settings)
+
+
 def test_live_tenants_cannot_exist_on_an_unauthenticated_gateway(db_path):
     # Auth off: creating a live tenant is refused.
     with TestClient(create_app(_settings(db_path, False, None))) as client:

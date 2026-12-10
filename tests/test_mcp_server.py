@@ -42,10 +42,10 @@ def test_mcp_initialize_list_tools_and_stdio_loop(tmp_path: Path):
     assert [r["id"] for r in responses] == [1, 2, 3]
     assert responses[0]["result"]["serverInfo"]["name"] == "renewgate-mcp"
     tool_names = [t["name"] for t in responses[1]["result"]["tools"]]
+    # ingest_usage_events is deliberately NOT exposed to AI support agents
     assert tool_names == [
         "evaluate_renewal_refund",
         "get_active_refund_policy",
-        "ingest_usage_events",
         "verify_audit_chain",
     ]
     assert responses[2]["result"]["isError"] is False
@@ -57,7 +57,7 @@ def test_mcp_initialize_list_tools_and_stdio_loop(tmp_path: Path):
     assert evaluate_schema["additionalProperties"] is False
 
 
-def test_mcp_agent_guardrail_usage_ingest_stripe_eval_and_chain_verify(tmp_path: Path):
+def test_mcp_agent_cannot_forge_usage_and_evaluates_with_least_privilege_key(tmp_path: Path):
     stripe_mock = MockStripeServer()
     gw = HttpStripeGateway("sk_test_renewgate", transport=stripe_mock.transport())
     settings = Settings(
@@ -72,33 +72,59 @@ def test_mcp_agent_guardrail_usage_ingest_stripe_eval_and_chain_verify(tmp_path:
     app = create_app(settings, stripe_gateway=gw, clock=lambda: requested)
 
     with TestClient(app) as tc:
-        mcp = RenewGateMCPServer(api_key="mcp_master", client=tc)
+        master_h = {"X-API-Key": "mcp_master"}
+        telemetry_key = tc.post(
+            "/v1/admin/tenants/default/keys",
+            headers=master_h,
+            json={"name": "Product Telemetry Pipeline", "role": "telemetry"},
+        ).json()["raw_api_key"]
+        evaluator_key = tc.post(
+            "/v1/admin/tenants/default/keys",
+            headers=master_h,
+            json={"name": "Support AI Agent", "role": "evaluator"},
+        ).json()["raw_api_key"]
 
-        # 1. Ingest customer usage via MCP tool
-        ing = mcp.handle_message(
+        mcp = RenewGateMCPServer(api_key=evaluator_key, client=tc)
+
+        # 1a. AI agent attempts to call removed ingest_usage_events tool -> rejected
+        attempt = mcp.handle_message(
             {
                 "jsonrpc": "2.0",
-                "id": 10,
+                "id": 9,
                 "method": "tools/call",
-                "params": {
-                    "name": "ingest_usage_events",
-                    "arguments": {
-                        "synced_at": iso(requested - timedelta(minutes=2)),
-                        "events": [
-                            {
-                                "event_id": "mcp_ev_1",
-                                "customer_id": "cus_stripe_1",
-                                "occurred_at": iso(PAID_AT + timedelta(hours=2)),
-                            }
-                        ],
-                    },
-                },
+                "params": {"name": "ingest_usage_events", "arguments": {"customer_id": "cus_stripe_1"}},
             }
         )
-        assert ing is not None and ing["result"]["isError"] is False
-        assert ing["result"]["structuredContent"]["inserted_count"] == 1
+        assert attempt is not None and attempt["result"]["isError"] is True
 
-        # 2. Evaluate via Stripe through MCP without manually supplying usage count -> auto-resolved!
+        # 1b. Even direct HTTP POST /v1/usage/events with the AI agent's evaluator key is forbidden (403)
+        assert (
+            tc.post(
+                "/v1/usage/events",
+                headers={"X-API-Key": evaluator_key},
+                json={"customer_id": "cus_stripe_1"},
+            ).status_code
+            == 403
+        )
+
+        # 1c. Trusted backend telemetry pipeline ingests real usage with its telemetry-scoped key
+        ing = tc.post(
+            "/v1/usage/events",
+            headers={"X-API-Key": telemetry_key},
+            json={
+                "synced_at": iso(requested - timedelta(minutes=2)),
+                "events": [
+                    {
+                        "event_id": "backend_ev_1",
+                        "customer_id": "cus_stripe_1",
+                        "occurred_at": iso(PAID_AT + timedelta(hours=2)),
+                    }
+                ],
+            },
+        )
+        assert ing.status_code == 201 and ing.json()["inserted_count"] == 1
+
+        # 2. AI agent evaluates via Stripe through MCP -> server resolves backend telemetry -> AUTO_APPROVE
         ev = mcp.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -150,8 +176,9 @@ def test_mcp_agent_guardrail_usage_ingest_stripe_eval_and_chain_verify(tmp_path:
         )
         assert bad is not None and bad["result"]["isError"] is True
 
-        # 4. Verify hash chain via MCP
-        ver = mcp.handle_message(
+        # 4. Verify hash chain via auditor/master key on MCP
+        mcp_auditor = RenewGateMCPServer(api_key="mcp_master", client=tc)
+        ver = mcp_auditor.handle_message(
             {
                 "jsonrpc": "2.0",
                 "id": 13,

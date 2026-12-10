@@ -69,7 +69,7 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
         key_id     TEXT PRIMARY KEY,
         tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
         name       TEXT NOT NULL,
-        role       TEXT NOT NULL CHECK (role IN ('admin','evaluator','reviewer','auditor')),
+        role       TEXT NOT NULL CHECK (role IN ('admin','evaluator','telemetry','reviewer','auditor')),
         key_prefix TEXT NOT NULL,
         key_hash   TEXT NOT NULL UNIQUE,
         created_at TEXT NOT NULL,
@@ -186,6 +186,10 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
             BEFORE UPDATE OR DELETE ON policies
             FOR EACH ROW EXECUTE FUNCTION renewgate_forbid_mutation();
         END IF;
+        ALTER TABLE tenant_api_keys DROP CONSTRAINT IF EXISTS tenant_api_keys_role_check;
+        ALTER TABLE tenant_api_keys
+            ADD CONSTRAINT tenant_api_keys_role_check
+            CHECK (role IN ('admin','evaluator','telemetry','reviewer','auditor'));
     END
     $$
     """,

@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-renewgate}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-renewgate_pilot_pass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to a strong secret in .env}
       POSTGRES_DB: ${POSTGRES_DB:-renewgate}
     volumes:
       - renewgate_pgdata:/var/lib/postgresql/data
@@ -23,7 +23,7 @@ services:
     ports:
       - "${RENEWGATE_PORT:-8000}:8000"
     environment:
-      RENEWGATE_DATABASE_URL: postgresql://${POSTGRES_USER:-renewgate}:${POSTGRES_PASSWORD:-renewgate_pilot_pass}@postgres:5432/${POSTGRES_DB:-renewgate}
+      RENEWGATE_DATABASE_URL: postgresql://${POSTGRES_USER:-renewgate}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-renewgate}
       RENEWGATE_POLICY_PATH: ${RENEWGATE_POLICY_PATH:-policy/v1.1.0.json}
       RENEWGATE_EXECUTION_MODE: ${RENEWGATE_EXECUTION_MODE:-shadow}
       # Auth is mandatory here: the API is published beyond localhost and may move money.
@@ -32,7 +32,7 @@ services:
       RENEWGATE_STRIPE_API_KEY: ${RENEWGATE_STRIPE_API_KEY:-}
       RENEWGATE_STRIPE_WEBHOOK_SECRET: ${RENEWGATE_STRIPE_WEBHOOK_SECRET:-}
       RENEWGATE_STRIPE_API_BASE: ${RENEWGATE_STRIPE_API_BASE:-https://api.stripe.com}
-      RENEWGATE_AUDIT_SIGNING_KEY: ${RENEWGATE_AUDIT_SIGNING_KEY:-renewgate_pilot_audit_signing_key}
+      RENEWGATE_AUDIT_SIGNING_KEY: ${RENEWGATE_AUDIT_SIGNING_KEY:-}
 
   dashboard:
     build: .

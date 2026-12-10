@@ -69,7 +69,7 @@ from ledger.audit_bundle import build_signed_audit_bundle
 
 MAX_CSV_BYTES = 10 * 1024 * 1024
 MAX_WEBHOOK_BYTES = 1 * 1024 * 1024
-ALL_ROLES: tuple[ApiKeyRole, ...] = ("admin", "evaluator", "reviewer", "auditor")
+ALL_ROLES: tuple[ApiKeyRole, ...] = ("admin", "evaluator", "telemetry", "reviewer", "auditor")
 REFUND_WEBHOOK_EVENTS: frozenset[str] = frozenset(
     {"refund.created", "refund.updated", "charge.refund.updated", "charge.refunded"}
 )
@@ -572,12 +572,12 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------ #
-    # Usage Telemetry Ingestion
+    # Usage Telemetry Ingestion (separated from 'evaluator' so AI/helpdesk keys cannot forge 0-usage syncs)
     # ------------------------------------------------------------------ #
     @app.post("/v1/usage/events", response_model=UsageIngestResponse, status_code=201)
     def ingest_usage_endpoint(
         request: UsageIngestRequest,
-        principal: AuthenticatedPrincipal = Depends(require_roles("admin", "evaluator")),
+        principal: AuthenticatedPrincipal = Depends(require_roles("admin", "telemetry")),
     ) -> UsageIngestResponse:
         try:
             return ledger.ingest_usage(request, tenant_id=principal.tenant_id)

@@ -14,7 +14,12 @@ EXECUTION_MODES: tuple[str, ...] = ("decision_only", "shadow", "live")
 SUPPORTED_DB_SCHEMES: tuple[str, ...] = ("postgresql://", "postgres://", "sqlite:///")
 DEFAULT_MAX_REQUEST_AGE_MINUTES = 15
 # Fragments of the example secrets shipped in .env.example; never acceptable at runtime.
-PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = ("replace_with", "replace_me", "change_me")
+PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
+    "replace_with",
+    "replace_me",
+    "change_me",
+    "renewgate_pilot_",
+)
 
 
 class ConfigurationError(RuntimeError):
@@ -124,10 +129,16 @@ class Settings:
             raise ConfigurationError(
                 "RENEWGATE_REQUIRE_AUTH=true but RENEWGATE_API_KEY is missing or empty; refusing to start"
             )
-        if self.api_key and any(marker in self.api_key.lower() for marker in PLACEHOLDER_SECRET_MARKERS):
-            raise ConfigurationError(
-                "RENEWGATE_API_KEY still holds the .env.example placeholder; set a real random secret"
-            )
+        for env_name, secret_value in (
+            ("RENEWGATE_API_KEY", self.api_key),
+            ("RENEWGATE_AUDIT_SIGNING_KEY", self.audit_signing_key),
+            ("RENEWGATE_STRIPE_API_KEY", self.stripe_api_key),
+            ("RENEWGATE_STRIPE_WEBHOOK_SECRET", self.stripe_webhook_secret),
+        ):
+            if secret_value and any(marker in secret_value.lower() for marker in PLACEHOLDER_SECRET_MARKERS):
+                raise ConfigurationError(
+                    f"{env_name} still holds a placeholder/example value; set a real random secret or unset it"
+                )
         if self.database_url is not None and self.database_url.strip():
             url = self.database_url.strip()
             if not url.startswith(SUPPORTED_DB_SCHEMES):

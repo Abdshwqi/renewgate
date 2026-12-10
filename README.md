@@ -12,7 +12,7 @@ RenewGate turns that into one deterministic verdict — `AUTO_APPROVE`, `AUTO_DE
 
 1. **Multi-Tenancy & Scoped RBAC API Keys:**
    * Full tenant isolation (`tenant_id`) across PostgreSQL and SQLite, with tenant-bound genesis hashes (`sha256("renewgate:genesis:" + tenant_id)`) so cross-tenant row tampering breaks `verify_hash_chain()`.
-   * SHA-256 hashed tenant API keys (`rg_live_<tenant>_<secret>`) with 4 least-privilege roles: `admin`, `evaluator`, `reviewer`, and `auditor`.
+   * SHA-256 hashed tenant API keys (`rg_live_<tenant>_<secret>`) with 5 least-privilege roles: `admin`, `evaluator`, `telemetry`, `reviewer`, and `auditor`.
 2. **Live Immutable Policy Studio (Zero-Restart Updates):**
    * Append-only `policies` version registry enforced by database triggers. Publish and activate new multi-currency & plan-tier policies (`POST /v1/policies`, `POST /v1/policies/{version}/activate`) live without restarting workers.
 3. **Usage Telemetry Store & Fail-Closed Auto-Resolution:**
@@ -21,7 +21,7 @@ RenewGate turns that into one deterministic verdict — `AUTO_APPROVE`, `AUTO_DE
    * `POST /v1/evaluate/stripe` fetches invoice, charge, 12-month refund history, open disputes and the plan tier directly from Stripe, takes usage from the telemetry store and the request time from the server clock, runs `decision_only`, `shadow` (`not_executed`), or `live` (`Idempotency-Key: renewgate_{decision_id}`), and reconciles signed `POST /v1/webhooks/stripe/{tenant_id}` events.
    * `POST /v1/integrations/helpdesk/evaluate` returns ready-to-apply Zendesk/Intercom tags, timeline internal notes, ticket status, and customer reply templates.
 5. **MCP Server for AI Customer Support Agents (`python -m mcp_server`):**
-   * Stdio JSON-RPC 2.0 Model Context Protocol server exposing `evaluate_renewal_refund`, `get_active_refund_policy`, `ingest_usage_events`, and `verify_audit_chain`. `evaluate_renewal_refund` accepts only a ticket ID and Stripe invoice/charge ID (plus an optional recent `requested_at`); any agent-supplied billing, usage or plan-tier fact is refused.
+   * Stdio JSON-RPC 2.0 Model Context Protocol server exposing `evaluate_renewal_refund`, `get_active_refund_policy`, and `verify_audit_chain` (usage ingestion is deliberately excluded so AI agents cannot forge zero-usage heartbeats). `evaluate_renewal_refund` accepts only a ticket ID and Stripe invoice/charge ID (plus an optional recent `requested_at`); any agent-supplied billing, usage or plan-tier fact is refused.
 6. **HMAC-Signed CFO Audit Bundles:**
    * `GET /v1/audit/export` exports a cryptographically signed JSON compliance bundle verifiable offline via `python scripts/verify_audit_bundle.py bundle.json --key <secret>`.
 
@@ -101,12 +101,12 @@ streamlit run dashboard/app.py
 | --- | --- | --- |
 | `POST /v1/admin/tenants` | Master `admin` | Provision an isolated SaaS tenant with execution mode, Stripe credentials, and initial policy. |
 | `GET /v1/admin/tenants` | `admin` | List tenants (all for master key; self for tenant admin). |
-| `POST /v1/admin/tenants/{tid}/keys` | `admin` | Issue a scoped `admin`, `evaluator`, `reviewer`, or `auditor` API key (raw key shown once). |
+| `POST /v1/admin/tenants/{tid}/keys` | `admin` | Issue a scoped `admin`, `evaluator`, `telemetry`, `reviewer`, or `auditor` API key (raw key shown once). |
 | `DELETE /v1/admin/keys/{key_id}` | `admin` | Immediately revoke an API key. |
 | `GET /v1/policy`, `GET /v1/policies` | Any role | Read active policy or list immutable policy version history. |
 | `POST /v1/policies` | `admin` | Publish a new immutable policy version (with optional immediate activation). |
 | `POST /v1/policies/{ver}/activate` | `admin` | Atomically switch the tenant's active policy version without restart. |
-| `POST /v1/usage/events` | `admin`, `evaluator` | Idempotently ingest customer product usage events and sync heartbeats. |
+| `POST /v1/usage/events` | `admin`, `telemetry` | Idempotently ingest customer product usage events and sync heartbeats (isolated from `evaluator`). |
 | `POST /v1/evaluate` | `admin`, `evaluator` | Advisory evaluation of a caller-supplied payload (stored usage used if omitted); appended to the ledger, **never executed**. |
 | `POST /v1/evaluate/stripe` | `admin`, `evaluator` | Fetch Stripe billing/dispute/refund context and plan tier, resolve stored usage, evaluate at server time, and execute `shadow`/`live`. Rejects caller usage fields (422) and a `plan_tier` that differs from Stripe (409). |
 | `POST /v1/integrations/helpdesk/evaluate` | `admin`, `evaluator` | Evaluate Zendesk/Intercom ticket and return tags, internal note, status, and reply template (`lookup_from_stripe=false` is advisory only). |

@@ -147,7 +147,7 @@ def test_rbac_enforcement_and_key_revocation(mt_app):
     with TestClient(app) as client:
         client.post("/v1/admin/tenants", headers=master, json={"tenant_id": "t1", "display_name": "T1"})
         keys = {}
-        for role in ("admin", "evaluator", "reviewer", "auditor"):
+        for role in ("admin", "evaluator", "telemetry", "reviewer", "auditor"):
             issued = client.post(
                 "/v1/admin/tenants/t1/keys",
                 headers=master,
@@ -164,13 +164,20 @@ def test_rbac_enforcement_and_key_revocation(mt_app):
             ).status_code
             == 403
         )
-        # Tenant admin CAN publish policy for its own tenant, evaluator/reviewer/auditor CANNOT (403)
+        # Tenant admin CAN publish policy for its own tenant; other roles CANNOT (403)
         new_pol = {"policy": {"policy_version": "v2.0.0", "allowed_currencies": ["usd", "eur"]}, "activate": True}
-        for denied_role in ("evaluator", "reviewer", "auditor"):
+        for denied_role in ("evaluator", "telemetry", "reviewer", "auditor"):
             assert client.post("/v1/policies", headers=h[denied_role], json=new_pol).status_code == 403
         assert client.post("/v1/policies", headers=h["admin"], json=new_pol).status_code == 201
 
-        # Evaluator can evaluate; reviewer and auditor cannot (403)
+        # Telemetry can ingest usage; evaluator, reviewer, and auditor CANNOT (403 prevents 0-usage forgery)
+        usage_body = {"customer_id": "cus_t1_1"}
+        for denied_usage_role in ("evaluator", "reviewer", "auditor"):
+            assert client.post("/v1/usage/events", headers=h[denied_usage_role], json=usage_body).status_code == 403
+        assert client.post("/v1/usage/events", headers=h["telemetry"], json=usage_body).status_code == 201
+
+        # Evaluator can evaluate; telemetry, reviewer, and auditor cannot (403)
+        assert client.post("/v1/evaluate", headers=h["telemetry"], json=base_payload()).status_code == 403
         assert client.post("/v1/evaluate", headers=h["reviewer"], json=base_payload()).status_code == 403
         assert client.post("/v1/evaluate", headers=h["auditor"], json=base_payload()).status_code == 403
         ev_res = client.post(
@@ -179,9 +186,10 @@ def test_rbac_enforcement_and_key_revocation(mt_app):
         assert ev_res.status_code == 200
         dec_id = ev_res.json()["decision_id"]
 
-        # Reviewer can reconcile; evaluator and auditor cannot (403)
+        # Reviewer can reconcile; evaluator, telemetry, and auditor cannot (403)
         rec_body = {"reviewer_id": "rev_1", "override_verdict": "APPROVED", "override_reason": "manual check"}
         assert client.post(f"/v1/reconcile/{dec_id}", headers=h["evaluator"], json=rec_body).status_code == 403
+        assert client.post(f"/v1/reconcile/{dec_id}", headers=h["telemetry"], json=rec_body).status_code == 403
         assert client.post(f"/v1/reconcile/{dec_id}", headers=h["auditor"], json=rec_body).status_code == 403
         assert client.post(f"/v1/reconcile/{dec_id}", headers=h["reviewer"], json=rec_body).status_code == 201
 

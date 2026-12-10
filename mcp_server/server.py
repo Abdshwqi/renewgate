@@ -63,30 +63,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "ingest_usage_events",
-        "description": "Record post-renewal customer product usage events or sync heartbeats in RenewGate.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "customer_id": {"type": "string"},
-                "synced_at": {"type": "string"},
-                "events": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "event_id": {"type": "string"},
-                            "customer_id": {"type": "string"},
-                            "occurred_at": {"type": "string"},
-                            "event_type": {"type": "string"},
-                        },
-                        "required": ["event_id", "customer_id", "occurred_at"],
-                    },
-                },
-            },
-        },
-    },
-    {
         "name": "verify_audit_chain",
         "description": "Verify cryptographic hash-chain integrity of the tenant's append-only audit ledger.",
         "inputSchema": {
@@ -146,8 +122,6 @@ class RenewGateMCPServer:
                 status, data = self._api_request("GET", "/v1/policy")
             elif name == "verify_audit_chain":
                 status, data = self._api_request("GET", "/v1/ledger/verify")
-            elif name == "ingest_usage_events":
-                status, data = self._api_request("POST", "/v1/usage/events", json_body=arguments)
             elif name == "evaluate_renewal_refund":
                 # Stripe-verified path only: the agent can never supply billing, usage or tier facts.
                 rejected = sorted(k for k in arguments if k not in EVALUATE_ARGUMENT_KEYS)

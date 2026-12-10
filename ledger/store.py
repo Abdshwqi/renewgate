@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS tenant_api_keys (
     key_id     TEXT PRIMARY KEY,
     tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
     name       TEXT NOT NULL,
-    role       TEXT NOT NULL CHECK (role IN ('admin','evaluator','reviewer','auditor')),
+    role       TEXT NOT NULL CHECK (role IN ('admin','evaluator','telemetry','reviewer','auditor')),
     key_prefix TEXT NOT NULL,
     key_hash   TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
@@ -252,6 +252,29 @@ def _migrate_legacy_sqlite(conn: sqlite3.Connection) -> None:
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
         if cols and "tenant_id" not in cols:
             conn.execute(f"ALTER TABLE {tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+
+    key_tbl = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='tenant_api_keys'"
+    ).fetchone()
+    if key_tbl is not None and key_tbl["sql"] and "'telemetry'" not in key_tbl["sql"]:
+        conn.execute(
+            """
+            CREATE TABLE tenant_api_keys_v2 (
+                key_id     TEXT PRIMARY KEY,
+                tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
+                name       TEXT NOT NULL,
+                role       TEXT NOT NULL CHECK (role IN ('admin','evaluator','telemetry','reviewer','auditor')),
+                key_prefix TEXT NOT NULL,
+                key_hash   TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT
+            )
+            """
+        )
+        conn.execute("INSERT INTO tenant_api_keys_v2 SELECT * FROM tenant_api_keys")
+        conn.execute("DROP TABLE tenant_api_keys")
+        conn.execute("ALTER TABLE tenant_api_keys_v2 RENAME TO tenant_api_keys")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON tenant_api_keys(tenant_id)")
 
 
 class Ledger:
