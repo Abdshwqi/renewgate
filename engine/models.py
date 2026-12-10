@@ -36,6 +36,10 @@ StripeRefundStatus = Literal[
 ]
 ApiKeyRole = Literal["admin", "evaluator", "telemetry", "reviewer", "auditor"]
 ExecutionMode = Literal["decision_only", "shadow", "live"]
+# Where a recorded decision's billing facts came from: fetched from Stripe by the server,
+# or supplied by the caller (advisory only, never executed).
+FactsSource = Literal["stripe_verified", "caller_supplied"]
+FACTS_SOURCES: tuple[str, ...] = ("stripe_verified", "caller_supplied")
 
 
 def validate_tenant_id(value: str) -> str:
@@ -207,6 +211,7 @@ class EngineInput(BaseModel):
     prior_refunds_last_12m: int = Field(ge=0)
     has_open_dispute: bool
     plan_tier: str | None = Field(default=None, min_length=1)
+    unverified_delayed_request: bool = False
 
     @model_validator(mode="after")
     def _require_utc(self) -> "EngineInput":
@@ -221,8 +226,15 @@ class EngineInput(BaseModel):
         return self
 
     @classmethod
-    def from_request(cls, request: RefundEvaluationRequest) -> "EngineInput":
-        return cls.model_validate(request.model_dump(mode="python", include=set(ENGINE_INPUT_FIELDS)))
+    def from_request(
+        cls,
+        request: RefundEvaluationRequest,
+        *,
+        unverified_delayed_request: bool = False,
+    ) -> "EngineInput":
+        data = request.model_dump(mode="python", include=set(ENGINE_INPUT_FIELDS))
+        data["unverified_delayed_request"] = unverified_delayed_request
+        return cls.model_validate(data)
 
 
 # --------------------------------------------------------------------------- #

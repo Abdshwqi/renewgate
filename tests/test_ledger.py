@@ -10,7 +10,7 @@ import pytest
 from engine.canonical import canonical_json
 from engine.evaluator import evaluate, to_engine_input
 from ledger import GENESIS_HASH, Ledger, LedgerIntegrityError, compute_record_hash
-from ledger.store import HASHED_COLUMNS
+from ledger.store import HASHED_COLUMNS, record_hash_payload
 from tests.conftest import make_request
 
 
@@ -48,7 +48,9 @@ def test_genesis_and_hash_formula(ledger, policy, db_path):
     for prev, row in zip([None, *stored[:-1]], stored):
         if prev is not None:
             assert row["prev_hash"] == prev["record_hash"]
-        payload = {c: row[c] for c in HASHED_COLUMNS}
+        payload = record_hash_payload(row)
+        assert set(payload) == {*HASHED_COLUMNS, "facts_source"}
+        assert payload["facts_source"] == "caller_supplied"  # record_decision's fail-closed default
         assert "id" not in payload and "created_at" not in payload
         import hashlib
 

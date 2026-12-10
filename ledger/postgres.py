@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
 from engine.canonical import canonical_json
+from ledger.crypto import SecretBox
 from engine.models import (
     ApiKeyCreateRequest,
     ApiKeyIssued,
@@ -26,6 +27,7 @@ from engine.models import (
     EligibilityVerdict,
     EngineInput,
     ExecutionMode,
+    FactsSource,
     PolicyConfig,
     PolicyVersionRecord,
     ReconciliationRecord,
@@ -38,8 +40,9 @@ from engine.models import (
     validate_tenant_id,
 )
 from ledger.store import (
+    COUNTED_IN_METRICS_SQL,
     GENESIS_HASH,
-    HASHED_COLUMNS,
+    LEDGER_RECORD_COLUMNS,
     ChainVerification,
     DecisionNotFoundError,
     LedgerIntegrityError,
@@ -48,6 +51,9 @@ from ledger.store import (
     TenantAlreadyExistsError,
     TenantNotFoundError,
     compute_record_hash,
+    metrics_summary,
+    record_hash_payload,
+    validate_facts_source,
     genesis_hash_for_tenant,
     hash_api_key,
     verify_chain_rows,
@@ -132,6 +138,7 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
         usage_snapshot_json TEXT NOT NULL,
         verdict             TEXT NOT NULL CHECK (verdict IN ('AUTO_APPROVE','AUTO_DENY','ESCALATE_TO_HUMAN')),
         verdict_json        TEXT NOT NULL,
+        facts_source        TEXT CHECK (facts_source IS NULL OR facts_source IN ('stripe_verified','caller_supplied')),
         prev_hash           TEXT NOT NULL,
         record_hash         TEXT NOT NULL UNIQUE,
         created_at          TEXT NOT NULL,
@@ -186,6 +193,8 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
             BEFORE UPDATE OR DELETE ON policies
             FOR EACH ROW EXECUTE FUNCTION renewgate_forbid_mutation();
         END IF;
+        ALTER TABLE audit_ledger ADD COLUMN IF NOT EXISTS facts_source TEXT
+            CHECK (facts_source IS NULL OR facts_source IN ('stripe_verified','caller_supplied'));
         ALTER TABLE tenant_api_keys DROP CONSTRAINT IF EXISTS tenant_api_keys_role_check;
         ALTER TABLE tenant_api_keys
             ADD CONSTRAINT tenant_api_keys_role_check
@@ -214,13 +223,20 @@ def _default_psycopg_connect(database_url: str) -> Any:
 class PostgresLedger:
     """Multi-worker, multi-tenant PostgreSQL audit ledger."""
 
-    def __init__(self, database_url: str, *, connect_fn: Callable[[str], Any] | None = None):
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        connect_fn: Callable[[str], Any] | None = None,
+        secret_box: SecretBox | None = None,
+    ):
         if not isinstance(database_url, str) or not database_url.strip().startswith(
             ("postgresql://", "postgres://")
         ):
             raise ValueError("PostgresLedger requires a postgresql:// or postgres:// URL")
         self.database_url = database_url.strip()
         self._connect_fn = connect_fn or _default_psycopg_connect
+        self._secret_box = secret_box or SecretBox()
         self._lock = threading.Lock()
 
         with self._write_txn() as cur:
@@ -239,6 +255,36 @@ class PostgresLedger:
                     "INSERT INTO ledger_head (tenant_id, row_count, last_record_hash) VALUES (%s, %s, %s)",
                     ("default", 0, GENESIS_HASH),
                 )
+            self._verify_and_rotate_secrets_in_txn(cur)
+
+    def _verify_and_rotate_secrets_in_txn(self, cur: Any) -> int:
+        cur.execute("SELECT tenant_id, stripe_api_key, stripe_webhook_secret FROM tenants")
+        rows = cur.fetchall()
+        rotated = 0
+        for row in rows:
+            tid = row["tenant_id"]
+            sk = row["stripe_api_key"]
+            wh = row["stripe_webhook_secret"]
+            plain_sk = self._secret_box.decrypt(sk, tenant_id=tid)
+            plain_wh = self._secret_box.decrypt(wh, tenant_id=tid)
+            if self._secret_box.enabled and (
+                self._secret_box.needs_reencryption(sk, tenant_id=tid)
+                or self._secret_box.needs_reencryption(wh, tenant_id=tid)
+            ):
+                cur.execute(
+                    "UPDATE tenants SET stripe_api_key = %s, stripe_webhook_secret = %s WHERE tenant_id = %s",
+                    (
+                        self._secret_box.encrypt(plain_sk, tenant_id=tid),
+                        self._secret_box.encrypt(plain_wh, tenant_id=tid),
+                        tid,
+                    ),
+                )
+                rotated += 1
+        return rotated
+
+    def rotate_tenant_secrets(self) -> int:
+        with self._write_txn() as cur:
+            return self._verify_and_rotate_secrets_in_txn(cur)
 
     @contextmanager
     def _connect(self) -> Iterator[Any]:
@@ -284,11 +330,13 @@ class PostgresLedger:
         stripe_webhook_secret: str | None,
         seed_policy: PolicyConfig,
     ) -> None:
+        enc_sk = self._secret_box.encrypt(stripe_api_key, tenant_id="default")
+        enc_wh = self._secret_box.encrypt(stripe_webhook_secret, tenant_id="default")
         with self._write_txn() as cur:
             cur.execute(
                 "UPDATE tenants SET execution_mode = %s, stripe_api_key = %s, stripe_webhook_secret = %s "
                 "WHERE tenant_id = %s",
-                (execution_mode, stripe_api_key, stripe_webhook_secret, "default"),
+                (execution_mode, enc_sk, enc_wh, "default"),
             )
             self._seed_policy_in_txn(cur, "default", seed_policy)
 
@@ -318,6 +366,8 @@ class PostgresLedger:
         tid = validate_tenant_id(request.tenant_id)
         now = _utc_now_iso()
         initial_policy = request.initial_policy or fallback_policy or PolicyConfig()
+        enc_sk = self._secret_box.encrypt(request.stripe_api_key, tenant_id=tid)
+        enc_wh = self._secret_box.encrypt(request.stripe_webhook_secret, tenant_id=tid)
         with self._write_txn() as cur:
             cur.execute("SELECT 1 AS ok FROM tenants WHERE tenant_id = %s", (tid,))
             if cur.fetchone() is not None:
@@ -329,8 +379,8 @@ class PostgresLedger:
                     tid,
                     request.display_name,
                     request.execution_mode,
-                    request.stripe_api_key,
-                    request.stripe_webhook_secret,
+                    enc_sk,
+                    enc_wh,
                     now,
                 ),
             )
@@ -370,7 +420,11 @@ class PostgresLedger:
             row = cur.fetchone()
         if row is None:
             raise TenantNotFoundError(tid)
-        return dict(row)
+        return {
+            "execution_mode": row["execution_mode"],
+            "stripe_api_key": self._secret_box.decrypt(row["stripe_api_key"], tenant_id=tid),
+            "stripe_webhook_secret": self._secret_box.decrypt(row["stripe_webhook_secret"], tenant_id=tid),
+        }
 
     def list_tenants(self) -> list[TenantConfig]:
         with self._snapshot_read() as cur:
@@ -701,8 +755,10 @@ class PostgresLedger:
         verdict: EligibilityVerdict,
         *,
         tenant_id: str = "default",
+        facts_source: FactsSource = "caller_supplied",
     ) -> tuple[EligibilityVerdict, bool]:
         tid = validate_tenant_id(tenant_id)
+        source = validate_facts_source(facts_source)
         genesis = genesis_hash_for_tenant(tid)
         with self._write_txn() as cur:
             # Serialize writers per tenant BEFORE the idempotency check.
@@ -741,13 +797,14 @@ class PostgresLedger:
                 "verdict": verdict.verdict,
                 "verdict_json": canonical_json(verdict.model_dump(mode="python")),
                 "prev_hash": prev_hash,
+                "facts_source": source,
             }
-            record_hash = compute_record_hash(prev_hash, record)
-            placeholders = ", ".join("%s" for _ in HASHED_COLUMNS)
+            record_hash = compute_record_hash(prev_hash, record_hash_payload(record))
+            placeholders = ", ".join("%s" for _ in LEDGER_RECORD_COLUMNS)
             cur.execute(
-                f"INSERT INTO audit_ledger (tenant_id, {', '.join(HASHED_COLUMNS)}, record_hash, created_at) "
+                f"INSERT INTO audit_ledger (tenant_id, {', '.join(LEDGER_RECORD_COLUMNS)}, record_hash, created_at) "
                 f"VALUES (%s, {placeholders}, %s, %s)",
-                (tid, *[record[c] for c in HASHED_COLUMNS], record_hash, _utc_now_iso()),
+                (tid, *[record[c] for c in LEDGER_RECORD_COLUMNS], record_hash, _utc_now_iso()),
             )
             cur.execute(
                 "UPDATE ledger_head SET row_count = row_count + 1, last_record_hash = %s WHERE tenant_id = %s",
@@ -833,7 +890,7 @@ class PostgresLedger:
     ) -> list[dict[str, Any]]:
         tid = validate_tenant_id(tenant_id)
         sql = (
-            "SELECT id, decision_id, ticket_id, customer_id, verdict, verdict_json, created_at "
+            "SELECT id, decision_id, ticket_id, customer_id, verdict, verdict_json, facts_source, created_at "
             "FROM audit_ledger WHERE tenant_id = %s"
         )
         params: list[Any] = [tid]
@@ -852,6 +909,7 @@ class PostgresLedger:
                 "ticket_id": r["ticket_id"],
                 "customer_id": r["customer_id"],
                 "verdict": r["verdict"],
+                "facts_source": r["facts_source"],
                 "created_at": r["created_at"],
                 "eligibility_verdict": json.loads(r["verdict_json"]),
             }
@@ -863,7 +921,7 @@ class PostgresLedger:
         genesis = genesis_hash_for_tenant(tid)
         with self._snapshot_read() as cur:
             cur.execute(
-                f"SELECT id, {', '.join(HASHED_COLUMNS)}, record_hash, created_at "
+                f"SELECT id, {', '.join(LEDGER_RECORD_COLUMNS)}, record_hash, created_at "
                 "FROM audit_ledger WHERE tenant_id = %s ORDER BY id",
                 (tid,),
             )
@@ -916,14 +974,19 @@ class PostgresLedger:
             cur.execute("SELECT COUNT(*) AS cnt FROM audit_ledger WHERE tenant_id = %s", (tid,))
             total = int(cur.fetchone()["cnt"])
             cur.execute(
+                "SELECT COUNT(*) AS cnt FROM audit_ledger WHERE tenant_id = %s AND facts_source = 'caller_supplied'",
+                (tid,),
+            )
+            advisory = int(cur.fetchone()["cnt"])
+            cur.execute(
                 "SELECT COUNT(*) AS cnt FROM audit_ledger "
-                "WHERE tenant_id = %s AND verdict IN ('AUTO_APPROVE','AUTO_DENY')",
+                f"WHERE tenant_id = %s AND verdict IN ('AUTO_APPROVE','AUTO_DENY') AND {COUNTED_IN_METRICS_SQL}",
                 (tid,),
             )
             automated = int(cur.fetchone()["cnt"])
             cur.execute(
                 "SELECT verdict_json FROM audit_ledger "
-                "WHERE tenant_id = %s AND verdict = 'ESCALATE_TO_HUMAN' ORDER BY id",
+                f"WHERE tenant_id = %s AND verdict = 'ESCALATE_TO_HUMAN' AND {COUNTED_IN_METRICS_SQL} ORDER BY id",
                 (tid,),
             )
             escalated = cur.fetchall()
@@ -941,19 +1004,13 @@ class PostgresLedger:
                 if rule["triggered"] and rule["effect"] == "ESCALATE_TO_HUMAN":
                     breakdown[rule["rule_code"]] = breakdown.get(rule["rule_code"], 0) + 1
 
-        return {
-            "total_decisions": total,
-            "automation_rate_pct": round((automated / total) * 100, 2) if total else 0.0,
-            "total_review_hours_saved": round((automated * avg_review_minutes) / 60, 2) if total else 0.0,
-            "escalation_breakdown_by_reason": dict(sorted(breakdown.items())),
-            "reconciled_override_count": overrides,
-        }
+        return metrics_summary(total, advisory, automated, breakdown, overrides, avg_review_minutes)
 
     def verify_hash_chain(self, *, tenant_id: str = "default") -> ChainVerification:
         tid = validate_tenant_id(tenant_id)
         with self._snapshot_read() as cur:
             cur.execute(
-                f"SELECT id, {', '.join(HASHED_COLUMNS)}, record_hash "
+                f"SELECT id, {', '.join(LEDGER_RECORD_COLUMNS)}, record_hash "
                 "FROM audit_ledger WHERE tenant_id = %s ORDER BY id",
                 (tid,),
             )

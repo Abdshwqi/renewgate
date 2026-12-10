@@ -1,0 +1,87 @@
+name: RenewGate CI
+
+on:
+  push:
+    branches: ["main", "master", "v0.*"]
+  pull_request:
+
+jobs:
+  sqlite-test-suite:
+    name: Python 3.12 Full Suite (SQLite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Verify deterministic sample dataset
+        run: python scripts/generate_sample_dataset.py
+      - name: Run full pytest suite
+        run: pytest -v
+
+  postgres16-live-integration:
+    name: PostgreSQL 16 Live Ledger & Concurrency
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: renewgate
+          POSTGRES_PASSWORD: ci_postgres_strong_password
+          POSTGRES_DB: renewgate_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U renewgate -d renewgate_ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run PostgreSQL live integration tests
+        env:
+          RENEWGATE_TEST_POSTGRES_URL: postgresql://renewgate:ci_postgres_strong_password@127.0.0.1:5432/renewgate_ci
+        run: pytest tests/test_postgres_ledger.py -v
+
+  docker-smoke-test:
+    name: Docker Build & Healthcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production Docker image
+        run: docker build -t renewgate:ci .
+      - name: Boot container and probe /healthz
+        run: |
+          docker run -d --name rg-smoke -p 127.0.0.1:8000:8000 \
+            -e RENEWGATE_DB_PATH=/app/storage/smoke.db \
+            -e RENEWGATE_POLICY_PATH=policy/v1.1.0.json \
+            -e RENEWGATE_EXECUTION_MODE=shadow \
+            -e RENEWGATE_REQUIRE_AUTH=true \
+            -e RENEWGATE_API_KEY=ci_random_32_byte_master_secret_token_ok \
+            -e RENEWGATE_REQUIRE_SECRETS_ENCRYPTION=true \
+            -e RENEWGATE_SECRETS_ENCRYPTION_KEY=ci_aes_256_gcm_master_encryption_secret \
+            renewgate:ci uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8000/healthz | grep -q '"status":"ok"'; then
+              curl -fsS http://127.0.0.1:8000/healthz
+              docker rm -f rg-smoke
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs rg-smoke
+          docker rm -f rg-smoke
+          exit 1

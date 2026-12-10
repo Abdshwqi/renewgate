@@ -78,6 +78,11 @@ def _timestamp_anomaly(r: EngineInput, p: PolicyConfig) -> str | None:
             f"requested_at ({r.requested_at.isoformat()}) precedes renewal_paid_at "
             f"({r.renewal_paid_at.isoformat()})."
         )
+    if r.unverified_delayed_request is True:
+        return (
+            f"Claimed requested_at ({r.requested_at.isoformat()}) exceeds maximum verified server skew "
+            "window; escalated for human verification."
+        )
     return None
 
 
@@ -162,18 +167,34 @@ RULE_CHECKS: dict[str, _Check] = {
 }
 
 
-def to_engine_input(request: RefundEvaluationRequest | EngineInput) -> EngineInput:
+def to_engine_input(
+    request: RefundEvaluationRequest | EngineInput,
+    *,
+    unverified_delayed_request: bool = False,
+) -> EngineInput:
     """Promote a validated boundary DTO to the strict layer-2 engine model."""
     if isinstance(request, EngineInput):
+        if unverified_delayed_request and not request.unverified_delayed_request:
+            return request.model_copy(update={"unverified_delayed_request": True})
         return request
     if isinstance(request, RefundEvaluationRequest):
-        return EngineInput.from_request(request)
+        return EngineInput.from_request(
+            request, unverified_delayed_request=unverified_delayed_request
+        )
     raise TypeError("evaluate() requires a RefundEvaluationRequest or EngineInput")
 
 
-def compute_decision_id(policy_version: str, engine_input: EngineInput) -> str:
+def compute_decision_id(
+    policy_version: str,
+    engine_input: EngineInput,
+    *,
+    caller_supplied_facts: bool = False,
+) -> str:
     payload = canonical_json(engine_input.model_dump(mode="python"))
-    digest = hashlib.sha256(f"{policy_version}|{engine_input.ticket_id}|{payload}".encode()).hexdigest()
+    # Advisory decisions on caller-supplied facts get their own id space, so one can never
+    # take the ledger slot of the Stripe-verified decision for the same facts.
+    domain = "caller_supplied|" if caller_supplied_facts else ""
+    digest = hashlib.sha256(f"{domain}{policy_version}|{engine_input.ticket_id}|{payload}".encode()).hexdigest()
     return "dec_" + digest[:24]
 
 
@@ -190,8 +211,16 @@ def select_verdict(triggered: set[str]) -> Verdict:
     return "AUTO_APPROVE"
 
 
-def evaluate(request: RefundEvaluationRequest | EngineInput, policy: PolicyConfig) -> EligibilityVerdict:
-    """Evaluate one renewal refund request. Pure and deterministic."""
+def evaluate(
+    request: RefundEvaluationRequest | EngineInput,
+    policy: PolicyConfig,
+    *,
+    caller_supplied_facts: bool = False,
+) -> EligibilityVerdict:
+    """Evaluate one renewal refund request. Pure and deterministic.
+
+    ``caller_supplied_facts`` changes only the decision id (see compute_decision_id).
+    """
     if not isinstance(policy, PolicyConfig):
         raise TypeError("evaluate() requires a PolicyConfig")
     engine_input = to_engine_input(request)
@@ -208,7 +237,9 @@ def evaluate(request: RefundEvaluationRequest | EngineInput, policy: PolicyConfi
     missing_signals = [name for name in USAGE_SIGNAL_FIELDS if getattr(engine_input, name) is None]
 
     return EligibilityVerdict(
-        decision_id=compute_decision_id(policy.policy_version, engine_input),
+        decision_id=compute_decision_id(
+            policy.policy_version, engine_input, caller_supplied_facts=caller_supplied_facts
+        ),
         verdict=select_verdict(triggered),
         policy_version=policy.policy_version,
         rule_results=rule_results,

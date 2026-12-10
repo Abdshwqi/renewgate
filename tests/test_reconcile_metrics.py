@@ -6,13 +6,22 @@ import sqlite3
 
 import pytest
 
-from tests.conftest import base_payload
+from engine import evaluator
+from tests.conftest import base_payload, make_request
 
 
 def evaluate(client, **overrides) -> dict:
-    r = client.post("/v1/evaluate", json=base_payload(**overrides))
-    assert r.status_code == 200, r.text
-    return r.json()
+    """Record a decision on Stripe-verified facts, as /v1/evaluate/stripe does.
+
+    Metrics count only verified decisions; advisory /v1/evaluate calls are excluded
+    (see test_advisory_evaluations_do_not_move_the_metrics).
+    """
+    state = client.app.state
+    engine_input = evaluator.to_engine_input(make_request(**overrides))
+    stored, _created = state.ledger.record_decision(
+        engine_input, evaluator.evaluate(engine_input, state.policy), facts_source="stripe_verified"
+    )
+    return stored.model_dump(mode="json")
 
 
 def test_metrics_empty_ledger(client):
@@ -20,6 +29,7 @@ def test_metrics_empty_ledger(client):
     assert r.status_code == 200
     assert r.json() == {
         "total_decisions": 0,
+        "advisory_decisions_excluded": 0,
         "automation_rate_pct": 0.0,
         "total_review_hours_saved": 0.0,
         "escalation_breakdown_by_reason": {},
@@ -117,6 +127,7 @@ def test_metrics_full_shape_and_values(client):
     m = client.get("/v1/metrics", params={"avg_review_minutes": 6}).json()
     assert set(m) == {
         "total_decisions",
+        "advisory_decisions_excluded",
         "automation_rate_pct",
         "total_review_hours_saved",
         "escalation_breakdown_by_reason",
@@ -133,6 +144,19 @@ def test_metrics_full_shape_and_values(client):
         "CURRENCY_MISMATCH": 1,
     }
     assert m["reconciled_override_count"] == 2  # distinct decision_ids with an override
+
+
+def test_advisory_evaluations_do_not_move_the_metrics(client):
+    evaluate(client, ticket_id="verified_escalation", post_renewal_usage_events=None)
+    for i in range(5):  # invented AUTO_APPROVE tickets on caller-supplied facts
+        r = client.post("/v1/evaluate", json=base_payload(ticket_id=f"invented_{i}"))
+        assert r.status_code == 200 and r.json()["verdict"] == "AUTO_APPROVE"
+    m = client.get("/v1/metrics").json()
+    assert m["total_decisions"] == 6
+    assert m["advisory_decisions_excluded"] == 5
+    assert m["automation_rate_pct"] == 0.0
+    assert m["total_review_hours_saved"] == 0.0
+    assert m["escalation_breakdown_by_reason"] == {"STALE_OR_MISSING_USAGE": 1}
 
 
 def test_metrics_default_review_minutes(client):

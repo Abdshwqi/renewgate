@@ -25,7 +25,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from engine.canonical import canonical_json
+from ledger.crypto import SecretBox, is_encrypted_envelope
 from engine.models import (
+    FACTS_SOURCES,
     ApiKeyCreateRequest,
     ApiKeyIssued,
     ApiKeyRecord,
@@ -33,6 +35,7 @@ from engine.models import (
     EligibilityVerdict,
     EngineInput,
     ExecutionMode,
+    FactsSource,
     PolicyConfig,
     PolicyVersionRecord,
     ReconciliationRecord,
@@ -61,6 +64,22 @@ HASHED_COLUMNS: tuple[str, ...] = (
     "verdict_json",
     "prev_hash",
 )
+# Hashed only when non-NULL, so rows written before the column existed keep verifying,
+# while the provenance of every newer row is covered by its record_hash.
+OPTIONAL_HASHED_COLUMNS: tuple[str, ...] = ("facts_source",)
+LEDGER_RECORD_COLUMNS: tuple[str, ...] = HASHED_COLUMNS + OPTIONAL_HASHED_COLUMNS
+# Rows counted in operational metrics: everything except advisory caller-supplied decisions.
+COUNTED_IN_METRICS_SQL = "(facts_source IS NULL OR facts_source <> 'caller_supplied')"
+
+
+def record_hash_payload(row: Any) -> dict[str, Any]:
+    """The part of a ledger row that its record_hash covers (row: dict or sqlite3.Row)."""
+    payload = {c: row[c] for c in HASHED_COLUMNS}
+    present = set(row.keys())
+    for column in OPTIONAL_HASHED_COLUMNS:
+        if column in present and row[column] is not None:
+            payload[column] = row[column]
+    return payload
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tenants (
@@ -136,6 +155,7 @@ CREATE TABLE IF NOT EXISTS audit_ledger (
     usage_snapshot_json TEXT NOT NULL,
     verdict             TEXT NOT NULL CHECK (verdict IN ('AUTO_APPROVE','AUTO_DENY','ESCALATE_TO_HUMAN')),
     verdict_json        TEXT NOT NULL,
+    facts_source        TEXT CHECK (facts_source IS NULL OR facts_source IN ('stripe_verified','caller_supplied')),
     prev_hash           TEXT NOT NULL,
     record_hash         TEXT NOT NULL UNIQUE,
     created_at          TEXT NOT NULL,
@@ -253,6 +273,13 @@ def _migrate_legacy_sqlite(conn: sqlite3.Connection) -> None:
         if cols and "tenant_id" not in cols:
             conn.execute(f"ALTER TABLE {tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
 
+    ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_ledger)").fetchall()}
+    if ledger_cols and "facts_source" not in ledger_cols:
+        conn.execute(
+            "ALTER TABLE audit_ledger ADD COLUMN facts_source TEXT "
+            "CHECK (facts_source IS NULL OR facts_source IN ('stripe_verified','caller_supplied'))"
+        )
+
     key_tbl = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='tenant_api_keys'"
     ).fetchone()
@@ -278,9 +305,10 @@ def _migrate_legacy_sqlite(conn: sqlite3.Connection) -> None:
 
 
 class Ledger:
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, secret_box: SecretBox | None = None):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._secret_box = secret_box or SecretBox()
         self._lock = threading.Lock()
         with self._lock, self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -299,10 +327,46 @@ class Ledger:
                     "INSERT OR IGNORE INTO ledger_head (tenant_id, row_count, last_record_hash) VALUES ('default', 0, ?)",
                     (GENESIS_HASH,),
                 )
+                self._verify_and_rotate_secrets_in_txn(conn)
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+
+    def _verify_and_rotate_secrets_in_txn(self, conn: sqlite3.Connection) -> int:
+        rows = conn.execute(
+            "SELECT tenant_id, stripe_api_key, stripe_webhook_secret FROM tenants"
+        ).fetchall()
+        rotated = 0
+        for row in rows:
+            tid = row["tenant_id"]
+            sk = row["stripe_api_key"]
+            wh = row["stripe_webhook_secret"]
+            # Always decrypt to verify key validity / fail-closed if encrypted without key
+            plain_sk = self._secret_box.decrypt(sk, tenant_id=tid)
+            plain_wh = self._secret_box.decrypt(wh, tenant_id=tid)
+            if self._secret_box.enabled and (
+                self._secret_box.needs_reencryption(sk, tenant_id=tid)
+                or self._secret_box.needs_reencryption(wh, tenant_id=tid)
+            ):
+                conn.execute(
+                    "UPDATE tenants SET stripe_api_key = ?, stripe_webhook_secret = ? WHERE tenant_id = ?",
+                    (
+                        self._secret_box.encrypt(plain_sk, tenant_id=tid),
+                        self._secret_box.encrypt(plain_wh, tenant_id=tid),
+                        tid,
+                    ),
+                )
+                rotated += 1
+            elif not self._secret_box.enabled and (is_encrypted_envelope(sk) or is_encrypted_envelope(wh)):
+                # Unreachable because decrypt() above already raised SecretEncryptionError, kept for clarity
+                raise AssertionError("encrypted tenant secrets must fail closed without key")
+        return rotated
+
+    def rotate_tenant_secrets(self) -> int:
+        """Re-encrypt any plaintext or older-key tenant secrets under the primary key."""
+        with self._write_txn() as conn:
+            return self._verify_and_rotate_secrets_in_txn(conn)
 
     # ------------------------------------------------------------------ #
     @contextmanager
@@ -339,11 +403,13 @@ class Ledger:
         stripe_webhook_secret: str | None,
         seed_policy: PolicyConfig,
     ) -> None:
+        enc_sk = self._secret_box.encrypt(stripe_api_key, tenant_id="default")
+        enc_wh = self._secret_box.encrypt(stripe_webhook_secret, tenant_id="default")
         with self._write_txn() as conn:
             conn.execute(
                 "UPDATE tenants SET execution_mode = ?, stripe_api_key = ?, stripe_webhook_secret = ? "
                 "WHERE tenant_id = 'default'",
-                (execution_mode, stripe_api_key, stripe_webhook_secret),
+                (execution_mode, enc_sk, enc_wh),
             )
             self._seed_policy_in_txn(conn, "default", seed_policy)
 
@@ -375,6 +441,8 @@ class Ledger:
         tid = validate_tenant_id(request.tenant_id)
         now = _utc_now_iso()
         initial_policy = request.initial_policy or fallback_policy or PolicyConfig()
+        enc_sk = self._secret_box.encrypt(request.stripe_api_key, tenant_id=tid)
+        enc_wh = self._secret_box.encrypt(request.stripe_webhook_secret, tenant_id=tid)
         with self._write_txn() as conn:
             if conn.execute("SELECT 1 FROM tenants WHERE tenant_id = ?", (tid,)).fetchone() is not None:
                 raise TenantAlreadyExistsError(tid)
@@ -385,8 +453,8 @@ class Ledger:
                     tid,
                     request.display_name,
                     request.execution_mode,
-                    request.stripe_api_key,
-                    request.stripe_webhook_secret,
+                    enc_sk,
+                    enc_wh,
                     now,
                 ),
             )
@@ -425,7 +493,11 @@ class Ledger:
             ).fetchone()
         if row is None:
             raise TenantNotFoundError(tid)
-        return dict(row)
+        return {
+            "execution_mode": row["execution_mode"],
+            "stripe_api_key": self._secret_box.decrypt(row["stripe_api_key"], tenant_id=tid),
+            "stripe_webhook_secret": self._secret_box.decrypt(row["stripe_webhook_secret"], tenant_id=tid),
+        }
 
     def list_tenants(self) -> list[TenantConfig]:
         with self._connect() as conn:
@@ -739,9 +811,15 @@ class Ledger:
         verdict: EligibilityVerdict,
         *,
         tenant_id: str = "default",
+        facts_source: FactsSource = "caller_supplied",
     ) -> tuple[EligibilityVerdict, bool]:
-        """Idempotently append a decision to ``tenant_id``'s hash chain."""
+        """Idempotently append a decision to ``tenant_id``'s hash chain.
+
+        ``facts_source`` defaults to the advisory value: only a caller that fetched the
+        billing facts from Stripe itself may record a decision as ``stripe_verified``.
+        """
         tid = validate_tenant_id(tenant_id)
+        source = validate_facts_source(facts_source)
         genesis = genesis_hash_for_tenant(tid)
         with self._write_txn() as conn:
             existing = conn.execute(
@@ -774,12 +852,13 @@ class Ledger:
                 "verdict": verdict.verdict,
                 "verdict_json": canonical_json(verdict.model_dump(mode="python")),
                 "prev_hash": prev_hash,
+                "facts_source": source,
             }
-            record_hash = compute_record_hash(prev_hash, record)
+            record_hash = compute_record_hash(prev_hash, record_hash_payload(record))
             conn.execute(
-                f"INSERT INTO audit_ledger (tenant_id, {', '.join(HASHED_COLUMNS)}, record_hash, created_at) "
-                f"VALUES (?, {', '.join('?' for _ in HASHED_COLUMNS)}, ?, ?)",
-                (tid, *[record[c] for c in HASHED_COLUMNS], record_hash, _utc_now_iso()),
+                f"INSERT INTO audit_ledger (tenant_id, {', '.join(LEDGER_RECORD_COLUMNS)}, record_hash, created_at) "
+                f"VALUES (?, {', '.join('?' for _ in LEDGER_RECORD_COLUMNS)}, ?, ?)",
+                (tid, *[record[c] for c in LEDGER_RECORD_COLUMNS], record_hash, _utc_now_iso()),
             )
             conn.execute(
                 "UPDATE ledger_head SET row_count = row_count + 1, last_record_hash = ? WHERE tenant_id = ?",
@@ -861,7 +940,7 @@ class Ledger:
     ) -> list[dict[str, Any]]:
         tid = validate_tenant_id(tenant_id)
         sql = (
-            "SELECT id, decision_id, ticket_id, customer_id, verdict, verdict_json, created_at "
+            "SELECT id, decision_id, ticket_id, customer_id, verdict, verdict_json, facts_source, created_at "
             "FROM audit_ledger WHERE tenant_id = ?"
         )
         params: list[Any] = [tid]
@@ -879,6 +958,7 @@ class Ledger:
                 "ticket_id": r["ticket_id"],
                 "customer_id": r["customer_id"],
                 "verdict": r["verdict"],
+                "facts_source": r["facts_source"],
                 "created_at": r["created_at"],
                 "eligibility_verdict": json.loads(r["verdict_json"]),
             }
@@ -893,7 +973,7 @@ class Ledger:
             conn.execute("BEGIN")
             try:
                 rows = conn.execute(
-                    f"SELECT id, {', '.join(HASHED_COLUMNS)}, record_hash, created_at "
+                    f"SELECT id, {', '.join(LEDGER_RECORD_COLUMNS)}, record_hash, created_at "
                     "FROM audit_ledger WHERE tenant_id = ? ORDER BY id",
                     (tid,),
                 ).fetchall()
@@ -946,16 +1026,22 @@ class Ledger:
                 total = int(
                     conn.execute("SELECT COUNT(*) FROM audit_ledger WHERE tenant_id = ?", (tid,)).fetchone()[0]
                 )
+                advisory = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM audit_ledger WHERE tenant_id = ? AND facts_source = 'caller_supplied'",
+                        (tid,),
+                    ).fetchone()[0]
+                )
                 automated = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM audit_ledger "
-                        "WHERE tenant_id = ? AND verdict IN ('AUTO_APPROVE','AUTO_DENY')",
+                        f"WHERE tenant_id = ? AND verdict IN ('AUTO_APPROVE','AUTO_DENY') AND {COUNTED_IN_METRICS_SQL}",
                         (tid,),
                     ).fetchone()[0]
                 )
                 escalated = conn.execute(
                     "SELECT verdict_json FROM audit_ledger "
-                    "WHERE tenant_id = ? AND verdict = 'ESCALATE_TO_HUMAN' ORDER BY id",
+                    f"WHERE tenant_id = ? AND verdict = 'ESCALATE_TO_HUMAN' AND {COUNTED_IN_METRICS_SQL} ORDER BY id",
                     (tid,),
                 ).fetchall()
                 overrides = int(
@@ -975,13 +1061,7 @@ class Ledger:
                 if rule["triggered"] and rule["effect"] == "ESCALATE_TO_HUMAN":
                     breakdown[rule["rule_code"]] = breakdown.get(rule["rule_code"], 0) + 1
 
-        return {
-            "total_decisions": total,
-            "automation_rate_pct": round((automated / total) * 100, 2) if total else 0.0,
-            "total_review_hours_saved": round((automated * avg_review_minutes) / 60, 2) if total else 0.0,
-            "escalation_breakdown_by_reason": dict(sorted(breakdown.items())),
-            "reconciled_override_count": overrides,
-        }
+        return metrics_summary(total, advisory, automated, breakdown, overrides, avg_review_minutes)
 
     # ------------------------------------------------------------------ #
     def verify_hash_chain(self, *, tenant_id: str = "default") -> ChainVerification:
@@ -991,7 +1071,7 @@ class Ledger:
             conn.execute("BEGIN")
             try:
                 rows = conn.execute(
-                    f"SELECT id, {', '.join(HASHED_COLUMNS)}, record_hash "
+                    f"SELECT id, {', '.join(LEDGER_RECORD_COLUMNS)}, record_hash "
                     "FROM audit_ledger WHERE tenant_id = ? ORDER BY id",
                     (tid,),
                 ).fetchall()
@@ -1002,6 +1082,36 @@ class Ledger:
                 conn.execute("COMMIT")
 
         return verify_chain_rows(rows, head, expected_genesis=genesis_hash_for_tenant(tid))
+
+
+def validate_facts_source(value: str) -> str:
+    if value not in FACTS_SOURCES:
+        raise ValueError(f"facts_source must be one of {FACTS_SOURCES}, got {value!r}")
+    return value
+
+
+def metrics_summary(
+    total: int,
+    advisory: int,
+    automated: int,
+    breakdown: dict[str, int],
+    overrides: int,
+    avg_review_minutes: float,
+) -> dict[str, Any]:
+    """Automation figures cover only decisions on server-verified (or pre-provenance) facts.
+
+    Advisory decisions on caller-supplied facts are counted in total_decisions but never in
+    the automation rate, so a caller cannot inflate it by submitting invented tickets.
+    """
+    counted = total - advisory
+    return {
+        "total_decisions": total,
+        "advisory_decisions_excluded": advisory,
+        "automation_rate_pct": round((automated / counted) * 100, 2) if counted else 0.0,
+        "total_review_hours_saved": round((automated * avg_review_minutes) / 60, 2) if counted else 0.0,
+        "escalation_breakdown_by_reason": dict(sorted(breakdown.items())),
+        "reconciled_override_count": overrides,
+    }
 
 
 def verify_chain_rows(
@@ -1019,8 +1129,7 @@ def verify_chain_rows(
                 f"row id={row['id']}: prev_hash link broken (expected {expected_prev[:12]}…, "
                 f"found {row['prev_hash'][:12]}…) — deletion, reordering or insertion"
             )
-        payload = {c: row[c] for c in HASHED_COLUMNS}
-        recomputed = compute_record_hash(row["prev_hash"], payload)
+        recomputed = compute_record_hash(row["prev_hash"], record_hash_payload(row))
         if recomputed != row["record_hash"]:
             errors.append(f"row id={row['id']}: record_hash mismatch — row content modified or forged")
         try:

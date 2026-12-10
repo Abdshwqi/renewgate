@@ -459,20 +459,37 @@ def test_stripe_requested_at_cannot_be_backdated_into_the_window(tmp_path: Path)
     with _make_client(tmp_path, server, mode="live", now=now) as client:
         _sync_usage(client, events=0, synced_at=now - timedelta(minutes=1))
 
+        # Backdated / delayed webhook (> 15m old): recorded in the audit ledger as ESCALATE_TO_HUMAN
+        # via Tier-1 TIMESTAMP_ANOMALY (never dropped on the floor, never auto-refunded).
         backdated = client.post(
             "/v1/evaluate/stripe", json=_stripe_eval_payload(requested_at=iso(PAID_AT + timedelta(hours=1)))
         )
-        assert backdated.status_code == 422, backdated.text
-        assert "reviewed by a human" in backdated.text
+        assert backdated.status_code == 200, backdated.text
+        b_body = backdated.json()
+        assert b_body["verdict"]["verdict"] == "ESCALATE_TO_HUMAN"
+        b_rules = {r["rule_code"] for r in b_body["verdict"]["rule_results"] if r["triggered"]}
+        assert "TIMESTAMP_ANOMALY" in b_rules
+        assert b_body["reconciliation"] is None
+        assert client.app.state.ledger.row_count() == 1
+
+        # Idempotent retry of the same delayed webhook writes no second row
+        backdated_retry = client.post(
+            "/v1/evaluate/stripe", json=_stripe_eval_payload(requested_at=iso(PAID_AT + timedelta(hours=1)))
+        )
+        assert backdated_retry.status_code == 200
+        assert backdated_retry.json()["verdict"]["decision_id"] == b_body["verdict"]["decision_id"]
+        assert client.app.state.ledger.row_count() == 1
 
         future = client.post(
             "/v1/evaluate/stripe", json=_stripe_eval_payload(requested_at=iso(now + timedelta(minutes=10)))
         )
         assert future.status_code == 422, future.text
-        assert client.app.state.ledger.row_count() == 0
+        assert client.app.state.ledger.row_count() == 1
 
         # Omitted -> server time is used, so the window check sees the real 400h delay.
-        server_time = client.post("/v1/evaluate/stripe", json=_stripe_eval_payload(requested_at=None))
+        server_time = client.post(
+            "/v1/evaluate/stripe", json=_stripe_eval_payload(ticket_id="tkt_srv_time", requested_at=None)
+        )
         assert server_time.status_code == 200, server_time.text
         assert server_time.json()["verdict"]["verdict"] == "AUTO_DENY"
 

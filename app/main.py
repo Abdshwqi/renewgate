@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from pydantic import BaseModel, Field, ValidationError
 
 from app.config import ConfigurationError, Settings
+from app.rate_limit import SlidingWindowRateLimiter
 from engine import evaluator
 from engine.backtest import BacktestReport, run_backtest
 from engine.csv_io import CSVValidationError, parse_backtest_csv
@@ -61,6 +62,7 @@ from ledger import (
     LedgerIntegrityError,
     PolicyNotFoundError,
     PolicyVersionConflictError,
+    SecretEncryptionError,
     TenantAlreadyExistsError,
     TenantNotFoundError,
     open_ledger,
@@ -76,6 +78,8 @@ REFUND_WEBHOOK_EVENTS: frozenset[str] = frozenset(
 # A caller-supplied requested_at may run slightly ahead of server time (clock skew) but never more.
 MAX_REQUESTED_AT_FUTURE_SKEW = timedelta(minutes=5)
 DECISION_ONLY_HEADER = "X-RenewGate-Execution"
+# All API keys of one tenant together may use this many times the per-key rate limit.
+TENANT_RATE_LIMIT_MULTIPLIER = 4
 
 
 def _utc_now() -> datetime:
@@ -92,6 +96,8 @@ class BacktestRequest(BaseModel):
 
 class MetricsResponse(BaseModel):
     total_decisions: int
+    # Decisions on caller-supplied facts: in total_decisions, left out of every figure below.
+    advisory_decisions_excluded: int = 0
     automation_rate_pct: float
     total_review_hours_saved: float
     escalation_breakdown_by_reason: dict[str, int]
@@ -132,6 +138,7 @@ def create_app(
     *,
     stripe_gateway: StripeGateway | None = None,
     clock: Callable[[], datetime] | None = None,
+    rate_clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build the multi-tenant app. Configuration problems raise here at startup.
 
@@ -141,13 +148,30 @@ def create_app(
     settings.validate()
     now_utc: Callable[[], datetime] = clock or _utc_now
     seed_policy = load_policy(settings.policy_path)
-    ledger = open_ledger(settings.db_path, settings.database_url)
-    ledger.configure_default_tenant(
-        execution_mode=settings.execution_mode,  # type: ignore[arg-type]
-        stripe_api_key=settings.stripe_api_key,
-        stripe_webhook_secret=settings.stripe_webhook_secret,
-        seed_policy=seed_policy,
+    try:
+        ledger = open_ledger(
+            settings.db_path,
+            settings.database_url,
+            secrets_encryption_key=settings.secrets_encryption_key,
+        )
+        ledger.configure_default_tenant(
+            execution_mode=settings.execution_mode,  # type: ignore[arg-type]
+            stripe_api_key=settings.stripe_api_key,
+            stripe_webhook_secret=settings.stripe_webhook_secret,
+            seed_policy=seed_policy,
+        )
+    except SecretEncryptionError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+    # Each API key gets its own budget, so one noisy key (say an AI agent's evaluator key)
+    # cannot starve the tenant's telemetry or reviewer keys; the tenant-wide cap still
+    # bounds the total load a tenant can generate by minting more keys.
+    rate_limiter = SlidingWindowRateLimiter(settings.rate_limit_per_minute, clock=rate_clock)
+    tenant_rate_limiter = SlidingWindowRateLimiter(
+        settings.rate_limit_per_minute * TENANT_RATE_LIMIT_MULTIPLIER, clock=rate_clock
     )
+    # Charged only for webhook deliveries that fail verification; see _handle_stripe_webhook.
+    unverified_webhook_limiter = SlidingWindowRateLimiter(settings.rate_limit_per_minute, clock=rate_clock)
     if not settings.require_auth:
         live_tenants = [t.tenant_id for t in ledger.list_tenants() if t.execution_mode == "live"]
         if live_tenants:
@@ -166,13 +190,27 @@ def create_app(
 
     app = FastAPI(
         title="RenewGate",
-        version="0.3.0",
+        version="0.4.0",
         description="Multi-tenant deterministic renewal refund eligibility, Stripe execution & AI guardrail engine.",
     )
     app.state.settings = settings
     app.state.policy = seed_policy
     app.state.ledger = ledger
     app.state.stripe_gateway = default_gateway
+    app.state.rate_limiter = rate_limiter
+    app.state.tenant_rate_limiter = tenant_rate_limiter
+
+    def _enforce_rate_limit(limiter: SlidingWindowRateLimiter, bucket: str, label: str) -> None:
+        allowed, retry_after = limiter.allow(bucket)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded for {label}; retry after {retry_after}s",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    def _client_host(http_request: Request) -> str:
+        return (http_request.client.host if http_request.client else None) or "unknown"
 
     def _parse_tenant_header(x_tenant_id: str | None) -> str:
         if x_tenant_id is None or not x_tenant_id.strip():
@@ -183,17 +221,21 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     def resolve_principal(
+        http_request: Request,
         x_api_key: Annotated[str | None, Header()] = None,
         x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-ID")] = None,
     ) -> AuthenticatedPrincipal:
         provided = x_api_key or ""
         expected_master = settings.api_key or ""
+        client_host = _client_host(http_request)
 
         # 1. Master / bootstrap platform key (constant-time comparison)
         if expected_master and provided and secrets.compare_digest(
             provided.encode("utf-8"), expected_master.encode("utf-8")
         ):
             target_tid = _parse_tenant_header(x_tenant_id)
+            # The platform key has its own budget per target tenant and never uses a tenant's cap.
+            _enforce_rate_limit(rate_limiter, f"master:{target_tid}", "the master API key")
             return AuthenticatedPrincipal(
                 tenant_id=target_tid,
                 role="admin",
@@ -212,16 +254,27 @@ def create_app(
                             status_code=403,
                             detail="API key is not authorized for requested X-Tenant-ID",
                         )
+                # Per-key budget first: a key over its own limit is turned away without
+                # using up the tenant-wide cap that the tenant's other keys rely on.
+                _enforce_rate_limit(rate_limiter, f"key:{tenant_principal.actor_id}", "this API key")
+                _enforce_rate_limit(
+                    tenant_rate_limiter,
+                    f"tenant:{tenant_principal.tenant_id}",
+                    f"tenant '{tenant_principal.tenant_id}'",
+                )
                 return tenant_principal
             if settings.require_auth or provided.strip().startswith("rg_"):
+                _enforce_rate_limit(rate_limiter, f"unauth:{client_host}", "unauthenticated client")
                 raise HTTPException(status_code=401, detail="invalid or missing X-API-Key")
 
         # 3. Missing key when auth is required
         if settings.require_auth:
+            _enforce_rate_limit(rate_limiter, f"unauth:{client_host}", "unauthenticated client")
             raise HTTPException(status_code=401, detail="invalid or missing X-API-Key")
 
         # 4. Local unauthenticated dev mode
         target_tid = _parse_tenant_header(x_tenant_id)
+        _enforce_rate_limit(rate_limiter, f"local_dev:{target_tid}", f"tenant '{target_tid}'")
         return AuthenticatedPrincipal(
             tenant_id=target_tid,
             role="admin",
@@ -245,6 +298,8 @@ def create_app(
             return ledger.get_tenant_runtime_secrets(tenant_id)
         except TenantNotFoundError as exc:
             raise HTTPException(status_code=404, detail=f"unknown tenant_id: {tenant_id}") from exc
+        except SecretEncryptionError as exc:
+            raise HTTPException(status_code=503, detail=f"tenant secret decryption failure: {exc}") from exc
 
     def active_policy_for_tenant(tenant_id: str) -> PolicyConfig:
         ensure_tenant_registered(tenant_id)
@@ -293,14 +348,17 @@ def create_app(
             return req
         return resolve_stored_usage(req, tenant_id)
 
-    def effective_requested_at(claimed: datetime | None) -> datetime:
-        """Server time by default; a caller-supplied value must be close to server time.
+    def effective_requested_at(claimed: datetime | None) -> tuple[datetime, bool, datetime]:
+        """Resolve ``(requested_at, is_delayed, server_now)``.
 
-        This stops a caller from back-dating a request into the renewal window.
+        Future timestamps (> 5m ahead) are rejected as malformed (HTTP 422).
+        Timestamps older than ``max_request_age_minutes`` are accepted *only* as
+        ``unverified_delayed_request=True``, which forces a Tier-1 ``TIMESTAMP_ANOMALY``
+        ``ESCALATE_TO_HUMAN`` verdict recorded in the audit ledger (never executed).
         """
         server_now = now_utc().astimezone(timezone.utc)
         if claimed is None:
-            return server_now
+            return server_now, False, server_now
         if claimed > server_now + MAX_REQUESTED_AT_FUTURE_SKEW:
             raise HTTPException(
                 status_code=422,
@@ -308,14 +366,8 @@ def create_app(
             )
         max_age = timedelta(minutes=settings.max_request_age_minutes)
         if claimed < server_now - max_age:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"requested_at is more than {settings.max_request_age_minutes} minutes older than "
-                    "server time and cannot be verified; this request must be reviewed by a human"
-                ),
-            )
-        return claimed
+            return claimed, True, server_now
+        return claimed, False, server_now
 
     def build_verified_request(
         *,
@@ -326,21 +378,16 @@ def create_app(
         stripe_charge_id: str | None,
         claimed_requested_at: datetime | None,
         claimed_plan_tier: str | None,
-    ) -> tuple[RefundEvaluationRequest, StripeBillingContext]:
-        """Assemble an evaluation request whose every fact comes from a server-side source.
-
-        Billing, dispute and refund history come from Stripe, the plan tier is the one
-        Stripe reports, usage comes from the telemetry store, and requested_at is
-        server time (or a caller value within the allowed skew). Only such requests
-        may trigger shadow/live execution.
-        """
-        requested_at = effective_requested_at(claimed_requested_at)
+    ) -> tuple[EngineInput, StripeBillingContext]:
+        """Assemble a strict EngineInput whose every fact comes from a server-side source."""
+        requested_at, delayed, server_now = effective_requested_at(claimed_requested_at)
         gw = stripe_gateway_for_tenant(tenant_id, runtime)
         try:
             billing = gw.fetch_billing_context(
                 stripe_invoice_id=stripe_invoice_id,
                 stripe_charge_id=stripe_charge_id,
-                reference_time=requested_at,
+                # Anchor 12m Stripe history lookback at server_now when delayed so backdating cannot hide refunds
+                reference_time=server_now if delayed else requested_at,
             )
         except StripeGatewayError as exc:
             raise HTTPException(status_code=502, detail=f"Stripe context fetch failed: {exc}") from exc
@@ -368,7 +415,8 @@ def create_app(
             has_open_dispute=billing.has_open_dispute,
             plan_tier=billing.detected_plan_tier,
         )
-        return resolve_stored_usage(request, tenant_id), billing
+        resolved = resolve_stored_usage(request, tenant_id)
+        return evaluator.to_engine_input(resolved, unverified_delayed_request=delayed), billing
 
     def apply_execution_mode(
         engine_input: EngineInput,
@@ -448,6 +496,8 @@ def create_app(
             "execution_mode": settings.execution_mode,
             "ledger_backend": settings.ledger_backend,
             "stripe_configured": app.state.stripe_gateway is not None,
+            "secrets_encrypted_at_rest": bool(settings.secrets_encryption_key),
+            "rate_limit_per_minute": settings.rate_limit_per_minute,
             "multi_tenant": True,
         }
 
@@ -604,9 +654,11 @@ def create_app(
         effective_policy = active_policy_for_tenant(tid)
         resolved_req = maybe_resolve_stored_usage(request, tid)
         engine_input = evaluator.to_engine_input(resolved_req)
-        verdict = evaluator.evaluate(engine_input, effective_policy)
+        verdict = evaluator.evaluate(engine_input, effective_policy, caller_supplied_facts=True)
         try:
-            stored, _created = ledger.record_decision(engine_input, verdict, tenant_id=tid)
+            stored, _created = ledger.record_decision(
+                engine_input, verdict, tenant_id=tid, facts_source="caller_supplied"
+            )
         except LedgerIntegrityError as exc:
             raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
         response.headers[DECISION_ONLY_HEADER] = "decision-only"
@@ -620,7 +672,7 @@ def create_app(
         tid = principal.tenant_id
         runtime = ensure_tenant_registered(tid)
         effective_policy = active_policy_for_tenant(tid)
-        resolved_req, billing = build_verified_request(
+        engine_input, billing = build_verified_request(
             tenant_id=tid,
             runtime=runtime,
             ticket_id=request.ticket_id,
@@ -629,10 +681,11 @@ def create_app(
             claimed_requested_at=request.requested_at,
             claimed_plan_tier=request.plan_tier,
         )
-        engine_input = evaluator.to_engine_input(resolved_req)
         verdict = evaluator.evaluate(engine_input, effective_policy)
         try:
-            stored, _created = ledger.record_decision(engine_input, verdict, tenant_id=tid)
+            stored, _created = ledger.record_decision(
+                engine_input, verdict, tenant_id=tid, facts_source="stripe_verified"
+            )
         except LedgerIntegrityError as exc:
             raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
 
@@ -652,27 +705,38 @@ def create_app(
         stripe_signature: str | None,
         tenant_id: str,
     ) -> dict[str, Any]:
+        # A delivery is only rate limited after it fails verification, and then per sender
+        # IP: forged or misrouted traffic can never use up the budget that genuine,
+        # correctly signed Stripe deliveries need, so it cannot block reconciliation.
+        client_host = _client_host(http_request)
+
+        def reject(status_code: int, detail: str) -> HTTPException:
+            _enforce_rate_limit(
+                unverified_webhook_limiter, f"webhook_unverified:{client_host}", "unverified webhook sender"
+            )
+            return HTTPException(status_code=status_code, detail=detail)
+
         try:
             tid = validate_tenant_id(tenant_id)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        runtime = ensure_tenant_registered(tid)
+            raise reject(400, str(exc)) from exc
+        try:
+            runtime = ensure_tenant_registered(tid)
+        except HTTPException as exc:
+            raise reject(exc.status_code, str(exc.detail)) from exc
         secret = runtime.get("stripe_webhook_secret") or (
             settings.stripe_webhook_secret if tid == "default" else None
         )
         if not secret:
-            raise HTTPException(
-                status_code=503,
-                detail=f"Stripe webhook secret is not configured for tenant '{tid}'",
-            )
+            raise reject(503, f"Stripe webhook secret is not configured for tenant '{tid}'")
         raw_body = await http_request.body()
         if len(raw_body) > MAX_WEBHOOK_BYTES:
-            raise HTTPException(status_code=413, detail="Webhook payload exceeds size limit")
+            raise reject(413, "Webhook payload exceeds size limit")
 
         try:
             event = verify_stripe_webhook(raw_body, stripe_signature, secret)
         except StripeWebhookError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise reject(400, str(exc)) from exc
 
         reconciled_ids: list[int] = []
         matched_decisions: list[str] = []
@@ -876,7 +940,7 @@ def create_app(
         effective_policy = active_policy_for_tenant(tid)
 
         if request.lookup_from_stripe:
-            resolved_req, _billing = build_verified_request(
+            engine_input, _billing = build_verified_request(
                 tenant_id=tid,
                 runtime=runtime,
                 ticket_id=request.ticket_id,
@@ -911,12 +975,17 @@ def create_app(
                 **direct_fields,
             )
             resolved_req = maybe_resolve_stored_usage(full_request, tid)
+            engine_input = evaluator.to_engine_input(resolved_req)
             facts_verified = False
 
-        engine_input = evaluator.to_engine_input(resolved_req)
-        verdict = evaluator.evaluate(engine_input, effective_policy)
+        verdict = evaluator.evaluate(engine_input, effective_policy, caller_supplied_facts=not facts_verified)
         try:
-            stored, _created = ledger.record_decision(engine_input, verdict, tenant_id=tid)
+            stored, _created = ledger.record_decision(
+                engine_input,
+                verdict,
+                tenant_id=tid,
+                facts_source="stripe_verified" if facts_verified else "caller_supplied",
+            )
         except LedgerIntegrityError as exc:
             raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
 

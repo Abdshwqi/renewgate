@@ -1,4 +1,4 @@
-# RenewGate (`v0.3.0` — Multi-Tenant SaaS & AI Guardrail Edition)
+# RenewGate (`v0.4.0` — Production Cloud & AI Guardrail Edition)
 
 **Multi-tenant, deterministic, fail-closed Subscription Renewal Refund Eligibility, Stripe Execution & AI Support Agent Guardrail Engine for B2C/SaaS.**
 
@@ -29,8 +29,11 @@ RenewGate turns that into one deterministic verdict — `AUTO_APPROVE`, `AUTO_DE
 
 ## Security Model (what may move money)
 
-* **Only server-verified facts can trigger execution.** `shadow`/`live` execution applies only to `POST /v1/evaluate/stripe` and the helpdesk endpoint with `lookup_from_stripe=true`, where billing facts and plan tier come from Stripe, usage from the telemetry store, and `requested_at` from the server clock (a caller value must be within `RENEWGATE_MAX_REQUEST_AGE_MINUTES`, default 15, and not in the future).
-* **Caller-supplied facts are advisory.** `POST /v1/evaluate` and helpdesk `lookup_from_stripe=false` are always decision-only (`X-RenewGate-Execution: decision-only`), whatever the tenant's execution mode.
+* **Only server-verified facts can trigger execution.** `shadow`/`live` execution applies only to `POST /v1/evaluate/stripe` and the helpdesk endpoint with `lookup_from_stripe=true`, where billing facts and plan tier come from Stripe, usage from the telemetry store, and `requested_at` from the server clock. If a caller-supplied `requested_at` lags server receipt by more than `RENEWGATE_MAX_REQUEST_AGE_MINUTES` (default 15), the decision is recorded in the audit ledger and escalated to `ESCALATE_TO_HUMAN` via `TIMESTAMP_ANOMALY` (never dropped on the floor, never auto-refunded).
+* **Tenant secrets encrypted at rest.** Set `RENEWGATE_SECRETS_ENCRYPTION_KEY` (comma-separated for zero-downtime key rotation) and `RENEWGATE_REQUIRE_SECRETS_ENCRYPTION=true` to encrypt every tenant's `stripe_api_key` and `stripe_webhook_secret` with **AES-256-GCM** bound to `AAD = tenant_id`.
+* **Per-key sliding-window rate limiting.** Each API key may make `RENEWGATE_RATE_LIMIT_PER_MINUTE` requests per minute (default `120`, HTTP `429` + `Retry-After`), and all keys of one tenant together at most 4x that. A runaway AI agent's evaluator key therefore cannot starve the tenant's telemetry or reviewer keys, nor other tenants. Limits are kept in memory per worker process.
+* **Webhooks are throttled only after verification fails.** Correctly signed Stripe deliveries are never rate limited; forged, unsigned or misrouted deliveries count against the sender IP's budget, so forged traffic cannot block refund reconciliation.
+* **Caller-supplied facts are advisory.** `POST /v1/evaluate` and helpdesk `lookup_from_stripe=false` are always decision-only (`X-RenewGate-Execution: decision-only`), whatever the tenant's execution mode. Their ledger rows carry `facts_source = "caller_supplied"` (verified ones `"stripe_verified"`); this field is covered by the record hash, and `GET /v1/metrics` leaves advisory decisions out of the automation figures (`advisory_decisions_excluded`). Rows written before this field existed have `facts_source = null` and still verify.
 * **Authentication is on by default.** `RENEWGATE_REQUIRE_AUTH` defaults to `true`; the gateway refuses to start in `live` mode (or with any `live` tenant in its database) when auth is disabled, and refuses the `.env.example` placeholder key.
 * **The dashboard holds no credentials.** Operators type their own (tenant-scoped) key; the gateway URL is fixed by `RENEWGATE_API_URL`; Docker Compose binds the dashboard to `127.0.0.1` by default.
 
@@ -88,7 +91,10 @@ streamlit run dashboard/app.py
 | `RENEWGATE_EXECUTION_MODE` | `decision_only` | Default tenant mode: `decision_only`, `shadow`, or `live`. |
 | `RENEWGATE_REQUIRE_AUTH` | `true` | Requires master or tenant `X-API-Key` on all `/v1/*` routes (except Stripe webhooks). `false` is for local dev only and is refused in `live` mode. |
 | `RENEWGATE_API_KEY` | — | Platform master key (required when `RENEWGATE_REQUIRE_AUTH=true`; the `.env.example` placeholder is refused). |
-| `RENEWGATE_MAX_REQUEST_AGE_MINUTES` | `15` | How far a caller-supplied `requested_at` may lag server time on Stripe-verified evaluations; older requests get HTTP 422 and go to a human. |
+| `RENEWGATE_MAX_REQUEST_AGE_MINUTES` | `15` | How far a caller-supplied `requested_at` may lag server time before triggering a Tier-1 `TIMESTAMP_ANOMALY` human escalation in the ledger. |
+| `RENEWGATE_SECRETS_ENCRYPTION_KEY` | — | Comma-separated AES-256-GCM passphrase(s) (16+ chars each) for encrypting tenant Stripe secrets at rest (`primary,old`). |
+| `RENEWGATE_REQUIRE_SECRETS_ENCRYPTION` | `false` | `true` (default in Docker Compose & `render.yaml`) refuses startup without `RENEWGATE_SECRETS_ENCRYPTION_KEY`. |
+| `RENEWGATE_RATE_LIMIT_PER_MINUTE` | `120` | Requests per 60s per API key (a tenant's keys together: 4x this); also the budget for failed webhook deliveries per sender IP. `HTTP 429` + `Retry-After`. |
 | `RENEWGATE_STRIPE_API_KEY` | — | Default tenant Stripe secret key (`sk_test_...` / `sk_live_...`). |
 | `RENEWGATE_STRIPE_WEBHOOK_SECRET` | — | Default tenant `whsec_...` secret for `Stripe-Signature` HMAC-SHA256 verification. |
 | `RENEWGATE_AUDIT_SIGNING_KEY` | — | Secret key used by `GET /v1/audit/export` and `scripts/verify_audit_bundle.py`. |
@@ -112,7 +118,7 @@ streamlit run dashboard/app.py
 | `POST /v1/integrations/helpdesk/evaluate` | `admin`, `evaluator` | Evaluate Zendesk/Intercom ticket and return tags, internal note, status, and reply template (`lookup_from_stripe=false` is advisory only). |
 | `POST /v1/webhooks/stripe[/{tid}]` | `Stripe-Signature` | Verify HMAC-SHA256 webhook signature and append refund status updates to `reconciliations`. |
 | `POST /v1/reconcile/{decision_id}` | `admin`, `reviewer` | Record human reviewer override (`APPROVED`/`REJECTED`) or Stripe execution status. |
-| `GET /v1/decisions`, `GET /v1/metrics` | `admin`, `reviewer`, `auditor` | Tenant escalation queue feed and operational ROI metrics. |
+| `GET /v1/decisions`, `GET /v1/metrics` | `admin`, `reviewer`, `auditor` | Tenant escalation queue feed (each item has `facts_source`) and operational ROI metrics (advisory decisions excluded). |
 | `GET /v1/ledger/verify` | `admin`, `reviewer`, `auditor` | Verify cryptographic hash-chain integrity for the active tenant. |
 | `GET /v1/audit/export` | `admin`, `auditor` | Export HMAC-SHA256 signed JSON compliance audit bundle. |
 | `POST /v1/backtest`, `POST /v1/backtest/csv` | `admin`, `evaluator` | Read-only historical backtesting (JSON or multipart CSV). |

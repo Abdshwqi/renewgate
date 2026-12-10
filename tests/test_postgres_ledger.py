@@ -176,10 +176,13 @@ def test_postgres_ledger_reconciliations_metrics_and_listing(pg_harness, policy)
     pg_ledger, _backing, _recorded_sql, _connect_fn = pg_harness
 
     ei_ok = to_engine_input(make_request(ticket_id="tkt_pg_ok"))
-    v_ok, _ = pg_ledger.record_decision(ei_ok, evaluate(ei_ok, policy))
+    v_ok, _ = pg_ledger.record_decision(ei_ok, evaluate(ei_ok, policy), facts_source="stripe_verified")
 
     ei_esc = to_engine_input(make_request(ticket_id="tkt_pg_esc", post_renewal_usage_events=None))
-    v_esc, _ = pg_ledger.record_decision(ei_esc, evaluate(ei_esc, policy))
+    v_esc, _ = pg_ledger.record_decision(ei_esc, evaluate(ei_esc, policy), facts_source="stripe_verified")
+
+    ei_adv = to_engine_input(make_request(ticket_id="tkt_pg_advisory"))
+    pg_ledger.record_decision(ei_adv, evaluate(ei_adv, policy, caller_supplied_facts=True))
 
     rec1 = pg_ledger.add_reconciliation(
         v_ok.decision_id,
@@ -196,9 +199,16 @@ def test_postgres_ledger_reconciliations_metrics_and_listing(pg_harness, policy)
 
     escalated_list = pg_ledger.list_decisions(verdict="ESCALATE_TO_HUMAN")
     assert [d["ticket_id"] for d in escalated_list] == ["tkt_pg_esc"]
+    assert {d["ticket_id"]: d["facts_source"] for d in pg_ledger.list_decisions()} == {
+        "tkt_pg_ok": "stripe_verified",
+        "tkt_pg_esc": "stripe_verified",
+        "tkt_pg_advisory": "caller_supplied",
+    }
+    assert pg_ledger.verify_hash_chain().valid
 
     m = pg_ledger.metrics(avg_review_minutes=6.0)
-    assert m["total_decisions"] == 2
+    assert m["total_decisions"] == 3
+    assert m["advisory_decisions_excluded"] == 1
     assert m["automation_rate_pct"] == 50.0
     assert m["total_review_hours_saved"] == pytest.approx(0.1)
     assert m["reconciled_override_count"] == 1
@@ -283,8 +293,38 @@ def test_open_ledger_and_settings_validation(tmp_path: Path):
 
 @pytest.mark.skipif(not os.environ.get("RENEWGATE_TEST_POSTGRES_URL"), reason="live Postgres URL not configured")
 def test_live_postgres_instance(policy):
-    live_pg = PostgresLedger(os.environ["RENEWGATE_TEST_POSTGRES_URL"])
-    ei = to_engine_input(make_request(ticket_id="tkt_live_pg_smoke"))
-    v, _ = live_pg.record_decision(ei, evaluate(ei, policy))
-    assert live_pg.get_verdict(v.decision_id) == v
+    from engine.models import ApiKeyCreateRequest, TenantCreateRequest
+    from ledger.crypto import SecretBox
+
+    url = os.environ["RENEWGATE_TEST_POSTGRES_URL"]
+    box = SecretBox.from_key_string("live_pg_ci_aes256_gcm_master_secret_key")
+    live_pg = PostgresLedger(url, secret_box=box)
+
+    # 1. Default tenant concurrent writes + hash chain verification
+    def _write_concurrent(idx: int):
+        ei = to_engine_input(make_request(ticket_id=f"tkt_live_pg_{idx % 10:02d}"))
+        return live_pg.record_decision(ei, evaluate(ei, policy))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_write_concurrent, range(18)))
     assert live_pg.verify_hash_chain().valid
+
+    # 2. Multi-tenant creation with encrypted Stripe secrets + scoped RBAC key
+    tid = f"ci_tenant_{os.getpid()}"
+    live_pg.create_tenant(
+        TenantCreateRequest(
+            tenant_id=tid,
+            display_name="CI Live Postgres Tenant",
+            execution_mode="shadow",
+            stripe_api_key="sk_test_live_pg_secret",
+            stripe_webhook_secret="whsec_live_pg_secret",
+        )
+    )
+    runtime = live_pg.get_tenant_runtime_secrets(tid)
+    assert runtime["stripe_api_key"] == "sk_test_live_pg_secret"
+    assert runtime["stripe_webhook_secret"] == "whsec_live_pg_secret"
+
+    issued = live_pg.issue_api_key(tid, ApiKeyCreateRequest(name="CI Key", role="telemetry"))
+    principal = live_pg.authenticate_api_key(issued.raw_api_key)
+    assert principal is not None and principal.tenant_id == tid and principal.role == "telemetry"
+    assert live_pg.verify_hash_chain(tenant_id=tid).valid

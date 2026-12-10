@@ -119,9 +119,9 @@ def test_backtest_uses_identical_engine_evaluate(client, monkeypatch, sample_csv
     calls = []
     original = evaluator_module.evaluate
 
-    def spy(request, policy):
+    def spy(request, policy, **kwargs):
         calls.append(request)
-        return original(request, policy)
+        return original(request, policy, **kwargs)
 
     monkeypatch.setattr(evaluator_module, "evaluate", spy)
     client.post("/v1/evaluate", json=base_payload())

@@ -7,12 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from engine.paths import PROJECT_ROOT, db_path_from_env, policy_path_from_env
+from ledger.crypto import SecretBox, SecretEncryptionError
 
 _TRUE = {"true", "1", "yes", "on"}
 _FALSE = {"false", "0", "no", "off", ""}
 EXECUTION_MODES: tuple[str, ...] = ("decision_only", "shadow", "live")
 SUPPORTED_DB_SCHEMES: tuple[str, ...] = ("postgresql://", "postgres://", "sqlite:///")
 DEFAULT_MAX_REQUEST_AGE_MINUTES = 15
+DEFAULT_RATE_LIMIT_PER_MINUTE = 120
 # Fragments of the example secrets shipped in .env.example; never acceptable at runtime.
 PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
     "replace_with",
@@ -92,6 +94,9 @@ class Settings:
     stripe_api_base: str = "https://api.stripe.com"
     audit_signing_key: str | None = None
     max_request_age_minutes: int = DEFAULT_MAX_REQUEST_AGE_MINUTES
+    secrets_encryption_key: str | None = None
+    require_secrets_encryption: bool = False
+    rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -114,6 +119,11 @@ class Settings:
             max_request_age_minutes=_parse_positive_int_env(
                 "RENEWGATE_MAX_REQUEST_AGE_MINUTES", DEFAULT_MAX_REQUEST_AGE_MINUTES
             ),
+            secrets_encryption_key=_clean_optional_env("RENEWGATE_SECRETS_ENCRYPTION_KEY"),
+            require_secrets_encryption=_parse_bool_env("RENEWGATE_REQUIRE_SECRETS_ENCRYPTION", False),
+            rate_limit_per_minute=_parse_positive_int_env(
+                "RENEWGATE_RATE_LIMIT_PER_MINUTE", DEFAULT_RATE_LIMIT_PER_MINUTE
+            ),
         )
         settings.validate()
         return settings
@@ -134,11 +144,23 @@ class Settings:
             ("RENEWGATE_AUDIT_SIGNING_KEY", self.audit_signing_key),
             ("RENEWGATE_STRIPE_API_KEY", self.stripe_api_key),
             ("RENEWGATE_STRIPE_WEBHOOK_SECRET", self.stripe_webhook_secret),
+            ("RENEWGATE_SECRETS_ENCRYPTION_KEY", self.secrets_encryption_key),
         ):
             if secret_value and any(marker in secret_value.lower() for marker in PLACEHOLDER_SECRET_MARKERS):
                 raise ConfigurationError(
                     f"{env_name} still holds a placeholder/example value; set a real random secret or unset it"
                 )
+        if self.require_secrets_encryption and not (
+            self.secrets_encryption_key and self.secrets_encryption_key.strip()
+        ):
+            raise ConfigurationError(
+                "RENEWGATE_REQUIRE_SECRETS_ENCRYPTION=true but RENEWGATE_SECRETS_ENCRYPTION_KEY is missing"
+            )
+        if self.secrets_encryption_key is not None:
+            try:
+                SecretBox.from_key_string(self.secrets_encryption_key)
+            except SecretEncryptionError as exc:
+                raise ConfigurationError(str(exc)) from exc
         if self.database_url is not None and self.database_url.strip():
             url = self.database_url.strip()
             if not url.startswith(SUPPORTED_DB_SCHEMES):
@@ -166,3 +188,7 @@ class Settings:
             self.max_request_age_minutes <= 0
         ):
             raise ConfigurationError("max_request_age_minutes must be a positive integer")
+        if isinstance(self.rate_limit_per_minute, bool) or not isinstance(self.rate_limit_per_minute, int) or (
+            self.rate_limit_per_minute <= 0
+        ):
+            raise ConfigurationError("rate_limit_per_minute must be a positive integer")

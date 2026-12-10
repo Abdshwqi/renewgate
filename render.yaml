@@ -1,0 +1,41 @@
+# Render Infrastructure-as-Code Blueprint for RenewGate (v0.4.0)
+# Deploy: Connect your GitHub repository in Render -> New -> Blueprint
+
+databases:
+  - name: renewgate-postgres
+    plan: starter
+    databaseName: renewgate
+    user: renewgate
+    postgresMajorVersion: "16"
+
+services:
+  - type: web
+    name: renewgate-api
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    envVars:
+      - key: RENEWGATE_DATABASE_URL
+        fromDatabase:
+          name: renewgate-postgres
+          property: connectionString
+      - key: RENEWGATE_POLICY_PATH
+        value: policy/v1.1.0.json
+      - key: RENEWGATE_EXECUTION_MODE
+        value: shadow
+      - key: RENEWGATE_REQUIRE_AUTH
+        value: "true"
+      - key: RENEWGATE_API_KEY
+        generateValue: true
+      - key: RENEWGATE_REQUIRE_SECRETS_ENCRYPTION
+        value: "true"
+      - key: RENEWGATE_SECRETS_ENCRYPTION_KEY
+        generateValue: true
+      - key: RENEWGATE_AUDIT_SIGNING_KEY
+        generateValue: true
+      - key: RENEWGATE_RATE_LIMIT_PER_MINUTE
+        value: "120"
+      - key: RENEWGATE_STRIPE_API_KEY
+        sync: false
+      - key: RENEWGATE_STRIPE_WEBHOOK_SECRET
+        sync: false
