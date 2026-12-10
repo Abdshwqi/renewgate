@@ -1,0 +1,65 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-renewgate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-renewgate_pilot_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-renewgate}
+    volumes:
+      - renewgate_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-renewgate} -d ${POSTGRES_DB:-renewgate}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${RENEWGATE_PORT:-8000}:8000"
+    environment:
+      RENEWGATE_DATABASE_URL: postgresql://${POSTGRES_USER:-renewgate}:${POSTGRES_PASSWORD:-renewgate_pilot_pass}@postgres:5432/${POSTGRES_DB:-renewgate}
+      RENEWGATE_POLICY_PATH: ${RENEWGATE_POLICY_PATH:-policy/v1.1.0.json}
+      RENEWGATE_EXECUTION_MODE: ${RENEWGATE_EXECUTION_MODE:-shadow}
+      # Auth is mandatory here: the API is published beyond localhost and may move money.
+      RENEWGATE_REQUIRE_AUTH: ${RENEWGATE_REQUIRE_AUTH:-true}
+      RENEWGATE_API_KEY: ${RENEWGATE_API_KEY:?set RENEWGATE_API_KEY to a long random secret in .env}
+      RENEWGATE_STRIPE_API_KEY: ${RENEWGATE_STRIPE_API_KEY:-}
+      RENEWGATE_STRIPE_WEBHOOK_SECRET: ${RENEWGATE_STRIPE_WEBHOOK_SECRET:-}
+      RENEWGATE_STRIPE_API_BASE: ${RENEWGATE_STRIPE_API_BASE:-https://api.stripe.com}
+      RENEWGATE_AUDIT_SIGNING_KEY: ${RENEWGATE_AUDIT_SIGNING_KEY:-renewgate_pilot_audit_signing_key}
+
+  dashboard:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      # Internal operator console: bound to localhost unless you deliberately expose it
+      # (behind a login / reverse proxy) with RENEWGATE_DASHBOARD_BIND=0.0.0.0.
+      - "${RENEWGATE_DASHBOARD_BIND:-127.0.0.1}:${RENEWGATE_DASHBOARD_PORT:-8501}:8501"
+    command:
+      - streamlit
+      - run
+      - dashboard/app.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+      - --server.headless=true
+    environment:
+      # No API key is given to the dashboard: operators sign in with their own scoped key.
+      RENEWGATE_API_URL: http://api:8000
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start-period: 10s
+      retries: 3
+
+volumes:
+  renewgate_pgdata:

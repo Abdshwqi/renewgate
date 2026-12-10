@@ -11,6 +11,7 @@ UTC-normalized ``datetime`` objects and strict primitive types.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -24,6 +25,7 @@ from pydantic import (
 )
 
 MAX_AMOUNT_CENTS = 100_000_000
+TENANT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 Verdict = Literal["AUTO_APPROVE", "AUTO_DENY", "ESCALATE_TO_HUMAN"]
 RuleEffect = Literal["AUTO_DENY", "ESCALATE_TO_HUMAN"]
@@ -32,6 +34,20 @@ OverrideVerdict = Literal["APPROVED", "REJECTED"]
 StripeRefundStatus = Literal[
     "pending", "requires_action", "succeeded", "failed", "canceled", "not_executed"
 ]
+ApiKeyRole = Literal["admin", "evaluator", "reviewer", "auditor"]
+ExecutionMode = Literal["decision_only", "shadow", "live"]
+
+
+def validate_tenant_id(value: str) -> str:
+    """Validate and normalize a tenant identifier slug (fail-closed)."""
+    if not isinstance(value, str):
+        raise ValueError("tenant_id must be a string")
+    cleaned = value.strip().lower()
+    if not TENANT_ID_PATTERN.match(cleaned):
+        raise ValueError(
+            f"invalid tenant_id {value!r}: expected 1-63 chars matching [a-z0-9][a-z0-9_-]*"
+        )
+    return cleaned
 
 _TRUE_TOKENS = {"true", "1"}
 _FALSE_TOKENS = {"false", "0"}
@@ -87,11 +103,17 @@ class RefundEvaluationRequest(BaseModel):
     prior_refund_in_cycle: BoundaryBool
     prior_refunds_last_12m: int = Field(ge=0)
     has_open_dispute: BoundaryBool
+    plan_tier: str | None = Field(default=None, min_length=1)
 
     @field_validator("renewal_paid_at", "requested_at", "usage_synced_at", mode="after")
     @classmethod
     def _normalize_utc(cls, value: datetime | None) -> datetime | None:
         return _to_utc(value)
+
+    @field_validator("plan_tier", mode="after")
+    @classmethod
+    def _normalize_plan_tier(cls, value: str | None) -> str | None:
+        return None if value is None else value.lower()
 
 
 ENGINE_INPUT_FIELDS: tuple[str, ...] = tuple(RefundEvaluationRequest.model_fields.keys())
@@ -102,6 +124,65 @@ class BacktestTicket(RefundEvaluationRequest):
 
     historical_decision: HistoricalDecision
     historical_reviewer_notes: str = ""
+
+
+CALLER_USAGE_FIELDS: tuple[str, ...] = ("post_renewal_usage_events", "usage_synced_at")
+
+
+def reject_caller_usage_fields(data: Any) -> Any:
+    """Verified (Stripe-backed) evaluations never accept usage signals from the caller.
+
+    Usage must come from the server-side telemetry store (``POST /v1/usage/events``)
+    so that a caller cannot claim "zero usage, synced just now" to unlock an
+    automatic refund.
+    """
+    if isinstance(data, dict):
+        supplied = [name for name in CALLER_USAGE_FIELDS if name in data]
+        if supplied:
+            raise ValueError(
+                f"{', '.join(supplied)} cannot be supplied by the caller on Stripe-verified evaluations; "
+                "usage is resolved from the telemetry store (ingest it via POST /v1/usage/events)"
+            )
+    return data
+
+
+class StripeEvaluationRequest(BaseModel):
+    """Minimal live request for /v1/evaluate/stripe.
+
+    Billing facts come from Stripe and usage from the server-side telemetry store.
+    ``requested_at`` defaults to server time (a caller-supplied value must be close
+    to server time) and ``plan_tier`` is only an assertion that must match the tier
+    Stripe reports.
+    """
+
+    model_config = ConfigDict(strict=False, extra="forbid", str_strip_whitespace=True)
+
+    ticket_id: str = Field(min_length=1)
+    stripe_invoice_id: str | None = Field(default=None, min_length=1)
+    stripe_charge_id: str | None = Field(default=None, min_length=1)
+    requested_at: AwareDatetime | None = None
+    plan_tier: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_caller_usage(cls, data: Any) -> Any:
+        return reject_caller_usage_fields(data)
+
+    @field_validator("requested_at", mode="after")
+    @classmethod
+    def _normalize_utc(cls, value: datetime | None) -> datetime | None:
+        return _to_utc(value)
+
+    @field_validator("plan_tier", mode="after")
+    @classmethod
+    def _normalize_tier(cls, value: str | None) -> str | None:
+        return None if value is None else value.lower()
+
+    @model_validator(mode="after")
+    def _require_stripe_reference(self) -> "StripeEvaluationRequest":
+        if not self.stripe_invoice_id and not self.stripe_charge_id:
+            raise ValueError("at least one of stripe_invoice_id or stripe_charge_id is required")
+        return self
 
 
 # --------------------------------------------------------------------------- #
@@ -125,6 +206,7 @@ class EngineInput(BaseModel):
     prior_refund_in_cycle: bool
     prior_refunds_last_12m: int = Field(ge=0)
     has_open_dispute: bool
+    plan_tier: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _require_utc(self) -> "EngineInput":
@@ -134,6 +216,8 @@ class EngineInput(BaseModel):
                 continue
             if value.tzinfo is None or value.utcoffset() != timedelta(0):
                 raise ValueError(f"{name} must be a UTC-normalized aware datetime")
+        if self.plan_tier is not None and self.plan_tier != self.plan_tier.strip().lower():
+            raise ValueError("plan_tier must be normalized to lowercase with no surrounding whitespace")
         return self
 
     @classmethod
@@ -144,6 +228,41 @@ class EngineInput(BaseModel):
 # --------------------------------------------------------------------------- #
 # Policy + output
 # --------------------------------------------------------------------------- #
+def _normalize_currency_caps(raw: dict[str, int]) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        raise ValueError("max_auto_refund_by_currency must be a mapping")
+    normalized: dict[str, int] = {}
+    for code, amount in raw.items():
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError("currency code in max_auto_refund_by_currency must be a non-empty string")
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
+            raise ValueError(f"max_auto_refund_by_currency['{code}'] must be an integer >= 0")
+        key = code.strip().lower()
+        if key in normalized:
+            raise ValueError(f"duplicate currency key '{key}' in max_auto_refund_by_currency")
+        normalized[key] = amount
+    return normalized
+
+
+class PlanPolicyOverride(BaseModel):
+    """Per-tier threshold overrides (e.g. 'monthly', 'annual')."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    renewal_window_hours: int | None = Field(default=None, gt=0)
+    post_renewal_usage_limit: int | None = Field(default=None, ge=0)
+    max_auto_refund_cents: int | None = Field(default=None, ge=0)
+    max_auto_refund_by_currency: dict[str, int] = Field(default_factory=dict)
+    max_prior_refunds_12m: int | None = Field(default=None, ge=0)
+
+    @field_validator("max_auto_refund_by_currency", mode="before")
+    @classmethod
+    def _validate_caps(cls, value: Any) -> dict[str, int]:
+        if value is None:
+            return {}
+        return _normalize_currency_caps(value)
+
+
 class PolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -153,6 +272,103 @@ class PolicyConfig(BaseModel):
     usage_data_freshness_minutes: int = Field(default=15, gt=0)
     max_auto_refund_cents: int = Field(default=10000, ge=0)
     max_prior_refunds_12m: int = Field(default=1, ge=0)
+    allowed_currencies: list[str] = Field(default_factory=lambda: ["usd"], min_length=1)
+    max_auto_refund_by_currency: dict[str, int] = Field(default_factory=dict)
+    plan_overrides: dict[str, PlanPolicyOverride] = Field(default_factory=dict)
+
+    @field_validator("allowed_currencies", mode="before")
+    @classmethod
+    def _normalize_allowed_currencies(cls, value: Any) -> list[str]:
+        if not isinstance(value, list) or not value:
+            raise ValueError("allowed_currencies must be a non-empty list of currency codes")
+        seen: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("allowed_currencies entries must be non-empty strings")
+            code = item.strip().lower()
+            if code not in seen:
+                seen.append(code)
+        return seen
+
+    @field_validator("max_auto_refund_by_currency", mode="before")
+    @classmethod
+    def _validate_currency_caps(cls, value: Any) -> dict[str, int]:
+        if value is None:
+            return {}
+        return _normalize_currency_caps(value)
+
+    @field_validator("plan_overrides", mode="before")
+    @classmethod
+    def _normalize_plan_overrides(cls, value: Any) -> dict[str, Any]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("plan_overrides must be a mapping")
+        out: dict[str, Any] = {}
+        for tier, override in value.items():
+            if not isinstance(tier, str) or not tier.strip():
+                raise ValueError("plan_overrides tier keys must be non-empty strings")
+            key = tier.strip().lower()
+            if key in out:
+                raise ValueError(f"duplicate plan_overrides key '{key}'")
+            out[key] = override
+        return out
+
+    @model_validator(mode="after")
+    def _check_currency_caps_subset(self) -> "PolicyConfig":
+        allowed = set(self.allowed_currencies)
+        for code in self.max_auto_refund_by_currency:
+            if code not in allowed:
+                raise ValueError(
+                    f"max_auto_refund_by_currency key '{code}' is not in allowed_currencies {self.allowed_currencies}"
+                )
+        for tier, override in self.plan_overrides.items():
+            for code in override.max_auto_refund_by_currency:
+                if code not in allowed:
+                    raise ValueError(
+                        f"plan_overrides['{tier}'].max_auto_refund_by_currency key '{code}' "
+                        f"is not in allowed_currencies {self.allowed_currencies}"
+                    )
+        return self
+
+    def _tier_override(self, plan_tier: str | None) -> PlanPolicyOverride | None:
+        if not plan_tier:
+            return None
+        return self.plan_overrides.get(plan_tier.strip().lower())
+
+    def is_currency_allowed(self, currency: str) -> bool:
+        code = currency.strip().lower()
+        return bool(code) and code in self.allowed_currencies
+
+    def effective_renewal_window_hours(self, plan_tier: str | None = None) -> int:
+        ov = self._tier_override(plan_tier)
+        if ov is not None and ov.renewal_window_hours is not None:
+            return ov.renewal_window_hours
+        return self.renewal_window_hours
+
+    def effective_post_renewal_usage_limit(self, plan_tier: str | None = None) -> int:
+        ov = self._tier_override(plan_tier)
+        if ov is not None and ov.post_renewal_usage_limit is not None:
+            return ov.post_renewal_usage_limit
+        return self.post_renewal_usage_limit
+
+    def effective_max_prior_refunds_12m(self, plan_tier: str | None = None) -> int:
+        ov = self._tier_override(plan_tier)
+        if ov is not None and ov.max_prior_refunds_12m is not None:
+            return ov.max_prior_refunds_12m
+        return self.max_prior_refunds_12m
+
+    def effective_max_auto_refund_cents(self, currency: str, plan_tier: str | None = None) -> int:
+        code = currency.strip().lower()
+        ov = self._tier_override(plan_tier)
+        if ov is not None:
+            if code in ov.max_auto_refund_by_currency:
+                return ov.max_auto_refund_by_currency[code]
+            if ov.max_auto_refund_cents is not None:
+                return ov.max_auto_refund_cents
+        if code in self.max_auto_refund_by_currency:
+            return self.max_auto_refund_by_currency[code]
+        return self.max_auto_refund_cents
 
 
 class RuleResult(BaseModel):
@@ -199,3 +415,142 @@ class ReconciliationRecord(ReconciliationRequest):
     id: int
     decision_id: str
     reconciled_at: str
+
+
+# --------------------------------------------------------------------------- #
+# Phase 2 — Multi-Tenancy, RBAC API Keys, Live Policies & Usage Telemetry
+# --------------------------------------------------------------------------- #
+class AuthenticatedPrincipal(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tenant_id: str
+    role: ApiKeyRole
+    actor_id: str
+    is_master: bool = False
+
+
+class TenantCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    tenant_id: str
+    display_name: str = Field(min_length=1, max_length=120)
+    execution_mode: ExecutionMode = "shadow"
+    stripe_api_key: str | None = Field(default=None, min_length=1)
+    stripe_webhook_secret: str | None = Field(default=None, min_length=1)
+    initial_policy: PolicyConfig | None = None
+
+    @field_validator("tenant_id", mode="before")
+    @classmethod
+    def _check_tid(cls, value: Any) -> str:
+        return validate_tenant_id(value)
+
+    @model_validator(mode="after")
+    def _require_stripe_key_for_live(self) -> "TenantCreateRequest":
+        if self.execution_mode == "live" and not self.stripe_api_key:
+            raise ValueError("execution_mode='live' requires stripe_api_key")
+        return self
+
+
+class TenantConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str
+    display_name: str
+    execution_mode: ExecutionMode
+    stripe_api_key_configured: bool
+    stripe_webhook_secret_configured: bool
+    active_policy_version: str | None = None
+    created_at: str
+
+
+class ApiKeyCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=120)
+    role: ApiKeyRole = "evaluator"
+
+
+class ApiKeyRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key_id: str
+    tenant_id: str
+    name: str
+    role: ApiKeyRole
+    key_prefix: str
+    created_at: str
+    revoked_at: str | None = None
+
+
+class ApiKeyIssued(ApiKeyRecord):
+    raw_api_key: str
+
+
+class PolicyPublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    policy: PolicyConfig
+    activate: bool = True
+
+
+class PolicyVersionRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str
+    policy_version: str
+    is_active: bool
+    policy: PolicyConfig
+    created_by: str
+    created_at: str
+
+
+class UsageEventItem(BaseModel):
+    model_config = ConfigDict(strict=False, extra="forbid", str_strip_whitespace=True)
+
+    event_id: str = Field(min_length=1, max_length=128)
+    customer_id: str = Field(min_length=1, max_length=128)
+    occurred_at: AwareDatetime
+    event_type: str = Field(default="product_activity", min_length=1, max_length=128)
+
+    @field_validator("occurred_at", mode="after")
+    @classmethod
+    def _utc_occurred(cls, value: datetime) -> datetime:
+        return value.astimezone(timezone.utc)
+
+
+class UsageIngestRequest(BaseModel):
+    model_config = ConfigDict(strict=False, extra="forbid", str_strip_whitespace=True)
+
+    events: list[UsageEventItem] = Field(default_factory=list, max_length=1000)
+    customer_id: str | None = Field(default=None, min_length=1, max_length=128)
+    synced_at: AwareDatetime | None = None
+
+    @field_validator("synced_at", mode="after")
+    @classmethod
+    def _utc_synced(cls, value: datetime | None) -> datetime | None:
+        return _to_utc(value)
+
+    @model_validator(mode="after")
+    def _require_events_or_customer_heartbeat(self) -> "UsageIngestRequest":
+        if not self.events and not self.customer_id:
+            raise ValueError("UsageIngestRequest requires at least one event or a customer_id heartbeat")
+        return self
+
+
+class UsageIngestResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str
+    inserted_count: int
+    duplicate_count: int
+    customers_synced: list[str]
+    synced_at: str
+
+
+class UsageSignalSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: str
+    has_sync_record: bool
+    post_renewal_usage_events: int | None = None
+    usage_synced_at: datetime | None = None

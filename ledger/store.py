@@ -1,20 +1,21 @@
-"""Append-only, tamper-evident SQLite audit ledger + reconciliations.
+"""Append-only, tamper-evident multi-tenant SQLite audit ledger, RBAC keys,
+immutable policy registry, and usage telemetry store.
 
 * ``PRAGMA journal_mode=WAL``; every write is serialized with a process-wide
   ``threading.Lock`` *and* ``BEGIN IMMEDIATE`` (which also serializes writers
   across processes).
-* The idempotency existence check and the insert run inside the same
-  ``BEGIN IMMEDIATE`` transaction.
-* ``ledger_head`` (row_count + last_record_hash) is updated atomically in the
-  same transaction, so tail deletions are detectable.
-* SQLite triggers refuse UPDATE/DELETE on ``audit_ledger`` and
-  ``reconciliations``; the hash chain is the evidence if someone bypasses them.
+* Every tenant has an isolated hash chain anchored at ``genesis_hash_for_tenant``
+  (``"0"*64`` for ``"default"``; ``sha256("renewgate:genesis:" + tenant_id)``
+  for named tenants so cross-tenant row transplant breaks verification).
+* SQLite triggers refuse UPDATE/DELETE on ``audit_ledger``, ``reconciliations``
+  and ``policies`` (immutable published policy versions).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -25,16 +26,29 @@ from typing import Any, Iterator
 
 from engine.canonical import canonical_json
 from engine.models import (
+    ApiKeyCreateRequest,
+    ApiKeyIssued,
+    ApiKeyRecord,
+    AuthenticatedPrincipal,
     EligibilityVerdict,
     EngineInput,
+    ExecutionMode,
+    PolicyConfig,
+    PolicyVersionRecord,
     ReconciliationRecord,
     ReconciliationRequest,
+    TenantConfig,
+    TenantCreateRequest,
+    UsageIngestRequest,
+    UsageIngestResponse,
+    UsageSignalSnapshot,
+    validate_tenant_id,
 )
 
 GENESIS_HASH = "0" * 64
 
-# Columns covered by record_hash: everything except id, created_at and the
-# record_hash itself (prev_hash is both the hash prefix and part of the payload).
+# Columns covered by record_hash: everything except id, tenant_id, created_at
+# and record_hash itself (tenant binding is enforced via the tenant genesis root).
 HASHED_COLUMNS: tuple[str, ...] = (
     "decision_id",
     "ticket_id",
@@ -49,9 +63,71 @@ HASHED_COLUMNS: tuple[str, ...] = (
 )
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS tenants (
+    tenant_id             TEXT PRIMARY KEY,
+    display_name          TEXT NOT NULL,
+    execution_mode        TEXT NOT NULL CHECK (execution_mode IN ('decision_only','shadow','live')),
+    stripe_api_key        TEXT,
+    stripe_webhook_secret TEXT,
+    created_at            TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tenant_api_keys (
+    key_id     TEXT PRIMARY KEY,
+    tenant_id  TEXT NOT NULL REFERENCES tenants(tenant_id),
+    name       TEXT NOT NULL,
+    role       TEXT NOT NULL CHECK (role IN ('admin','evaluator','reviewer','auditor')),
+    key_prefix TEXT NOT NULL,
+    key_hash   TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON tenant_api_keys(tenant_id);
+
+CREATE TABLE IF NOT EXISTS policies (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id      TEXT NOT NULL REFERENCES tenants(tenant_id),
+    policy_version TEXT NOT NULL,
+    policy_json    TEXT NOT NULL,
+    created_by     TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    UNIQUE (tenant_id, policy_version)
+);
+
+CREATE TABLE IF NOT EXISTS tenant_active_policy (
+    tenant_id      TEXT PRIMARY KEY REFERENCES tenants(tenant_id),
+    policy_version TEXT NOT NULL,
+    activated_by   TEXT NOT NULL,
+    activated_at   TEXT NOT NULL,
+    FOREIGN KEY (tenant_id, policy_version) REFERENCES policies(tenant_id, policy_version)
+);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id        TEXT NOT NULL REFERENCES tenants(tenant_id),
+    event_id         TEXT NOT NULL,
+    customer_id      TEXT NOT NULL,
+    occurred_at      TEXT NOT NULL,
+    occurred_at_unix REAL NOT NULL,
+    event_type       TEXT NOT NULL,
+    ingested_at      TEXT NOT NULL,
+    UNIQUE (tenant_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_lookup ON usage_events(tenant_id, customer_id, occurred_at_unix);
+
+CREATE TABLE IF NOT EXISTS customer_usage_sync (
+    tenant_id      TEXT NOT NULL REFERENCES tenants(tenant_id),
+    customer_id    TEXT NOT NULL,
+    last_synced_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, customer_id)
+);
+
 CREATE TABLE IF NOT EXISTS audit_ledger (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    decision_id         TEXT NOT NULL UNIQUE,
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    decision_id         TEXT NOT NULL,
     ticket_id           TEXT NOT NULL,
     customer_id         TEXT NOT NULL,
     stripe_invoice_id   TEXT NOT NULL,
@@ -62,27 +138,32 @@ CREATE TABLE IF NOT EXISTS audit_ledger (
     verdict_json        TEXT NOT NULL,
     prev_hash           TEXT NOT NULL,
     record_hash         TEXT NOT NULL UNIQUE,
-    created_at          TEXT NOT NULL
+    created_at          TEXT NOT NULL,
+    UNIQUE (tenant_id, decision_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_audit_ledger_tenant ON audit_ledger(tenant_id, id);
+
 CREATE TABLE IF NOT EXISTS ledger_head (
-    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    tenant_id        TEXT PRIMARY KEY,
     row_count        INTEGER NOT NULL,
     last_record_hash TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS reconciliations (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-    decision_id          TEXT NOT NULL REFERENCES audit_ledger(decision_id),
+    tenant_id            TEXT NOT NULL DEFAULT 'default',
+    decision_id          TEXT NOT NULL,
     stripe_refund_id     TEXT,
     actual_stripe_status TEXT,
     reviewer_id          TEXT,
     override_verdict     TEXT CHECK (override_verdict IS NULL OR override_verdict IN ('APPROVED','REJECTED')),
     override_reason      TEXT,
-    reconciled_at        TEXT NOT NULL
+    reconciled_at        TEXT NOT NULL,
+    FOREIGN KEY (tenant_id, decision_id) REFERENCES audit_ledger(tenant_id, decision_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_reconciliations_decision ON reconciliations(decision_id);
+CREATE INDEX IF NOT EXISTS idx_reconciliations_decision ON reconciliations(tenant_id, decision_id);
 
 CREATE TRIGGER IF NOT EXISTS audit_ledger_no_update BEFORE UPDATE ON audit_ledger
 BEGIN SELECT RAISE(ABORT, 'audit_ledger is append-only'); END;
@@ -92,6 +173,10 @@ CREATE TRIGGER IF NOT EXISTS reconciliations_no_update BEFORE UPDATE ON reconcil
 BEGIN SELECT RAISE(ABORT, 'reconciliations is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS reconciliations_no_delete BEFORE DELETE ON reconciliations
 BEGIN SELECT RAISE(ABORT, 'reconciliations is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS policies_no_update BEFORE UPDATE ON policies
+BEGIN SELECT RAISE(ABORT, 'policies is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS policies_no_delete BEFORE DELETE ON policies
+BEGIN SELECT RAISE(ABORT, 'policies is append-only'); END;
 """
 
 
@@ -100,6 +185,22 @@ class LedgerIntegrityError(RuntimeError):
 
 
 class DecisionNotFoundError(KeyError):
+    pass
+
+
+class TenantAlreadyExistsError(ValueError):
+    pass
+
+
+class TenantNotFoundError(KeyError):
+    pass
+
+
+class PolicyVersionConflictError(ValueError):
+    pass
+
+
+class PolicyNotFoundError(KeyError):
     pass
 
 
@@ -113,12 +214,44 @@ class ChainVerification:
         return self.valid
 
 
+def genesis_hash_for_tenant(tenant_id: str = "default") -> str:
+    tid = validate_tenant_id(tenant_id)
+    if tid == "default":
+        return GENESIS_HASH
+    return hashlib.sha256(f"renewgate:genesis:{tid}".encode("utf-8")).hexdigest()
+
+
 def compute_record_hash(prev_hash: str, record_payload: dict[str, Any]) -> str:
     return hashlib.sha256(f"{prev_hash}|{canonical_json(record_payload)}".encode()).hexdigest()
 
 
+def hash_api_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _migrate_legacy_sqlite(conn: sqlite3.Connection) -> None:
+    """In-place upgrade for pre-v0.3 single-tenant SQLite databases."""
+    head_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ledger_head)").fetchall()}
+    if head_cols and "tenant_id" not in head_cols:
+        old = conn.execute("SELECT row_count, last_record_hash FROM ledger_head WHERE id = 1").fetchone()
+        conn.execute("DROP TABLE ledger_head")
+        conn.execute(
+            "CREATE TABLE ledger_head (tenant_id TEXT PRIMARY KEY, row_count INTEGER NOT NULL, last_record_hash TEXT NOT NULL)"
+        )
+        if old is not None:
+            conn.execute(
+                "INSERT INTO ledger_head (tenant_id, row_count, last_record_hash) VALUES ('default', ?, ?)",
+                (old["row_count"], old["last_record_hash"]),
+            )
+
+    for tbl in ("audit_ledger", "reconciliations"):
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        if cols and "tenant_id" not in cols:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
 
 
 class Ledger:
@@ -130,10 +263,17 @@ class Ledger:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
             try:
+                _migrate_legacy_sqlite(conn)
                 for statement in _split_sql(SCHEMA):
                     conn.execute(statement)
+                now = _utc_now_iso()
                 conn.execute(
-                    "INSERT OR IGNORE INTO ledger_head (id, row_count, last_record_hash) VALUES (1, 0, ?)",
+                    "INSERT OR IGNORE INTO tenants (tenant_id, display_name, execution_mode, created_at) "
+                    "VALUES ('default', 'Default Tenant', 'decision_only', ?)",
+                    (now,),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO ledger_head (tenant_id, row_count, last_record_hash) VALUES ('default', 0, ?)",
                     (GENESIS_HASH,),
                 )
                 conn.execute("COMMIT")
@@ -166,24 +306,436 @@ class Ledger:
                 conn.execute("COMMIT")
 
     # ------------------------------------------------------------------ #
-    def record_decision(self, engine_input: EngineInput, verdict: EligibilityVerdict) -> tuple[EligibilityVerdict, bool]:
-        """Idempotently append a decision.
+    # Tenants & Scoped RBAC API Keys
+    # ------------------------------------------------------------------ #
+    def configure_default_tenant(
+        self,
+        *,
+        execution_mode: ExecutionMode,
+        stripe_api_key: str | None,
+        stripe_webhook_secret: str | None,
+        seed_policy: PolicyConfig,
+    ) -> None:
+        with self._write_txn() as conn:
+            conn.execute(
+                "UPDATE tenants SET execution_mode = ?, stripe_api_key = ?, stripe_webhook_secret = ? "
+                "WHERE tenant_id = 'default'",
+                (execution_mode, stripe_api_key, stripe_webhook_secret),
+            )
+            self._seed_policy_in_txn(conn, "default", seed_policy)
 
-        Returns ``(stored_verdict, created)``. If ``decision_id`` already
-        exists the stored verdict is replayed verbatim and nothing is written.
-        """
+    def _seed_policy_in_txn(self, conn: sqlite3.Connection, tid: str, policy: PolicyConfig) -> None:
+        now = _utc_now_iso()
+        exists = conn.execute(
+            "SELECT 1 FROM policies WHERE tenant_id = ? AND policy_version = ?",
+            (tid, policy.policy_version),
+        ).fetchone()
+        if exists is None:
+            conn.execute(
+                "INSERT INTO policies (tenant_id, policy_version, policy_json, created_by, created_at) "
+                "VALUES (?, ?, ?, 'system', ?)",
+                (tid, policy.policy_version, canonical_json(policy.model_dump(mode="python")), now),
+            )
+        active = conn.execute(
+            "SELECT policy_version FROM tenant_active_policy WHERE tenant_id = ?", (tid,)
+        ).fetchone()
+        if active is None:
+            conn.execute(
+                "INSERT INTO tenant_active_policy (tenant_id, policy_version, activated_by, activated_at) "
+                "VALUES (?, ?, 'system', ?)",
+                (tid, policy.policy_version, now),
+            )
+
+    def create_tenant(
+        self, request: TenantCreateRequest, *, fallback_policy: PolicyConfig | None = None
+    ) -> TenantConfig:
+        tid = validate_tenant_id(request.tenant_id)
+        now = _utc_now_iso()
+        initial_policy = request.initial_policy or fallback_policy or PolicyConfig()
+        with self._write_txn() as conn:
+            if conn.execute("SELECT 1 FROM tenants WHERE tenant_id = ?", (tid,)).fetchone() is not None:
+                raise TenantAlreadyExistsError(tid)
+            conn.execute(
+                "INSERT INTO tenants (tenant_id, display_name, execution_mode, stripe_api_key, "
+                "stripe_webhook_secret, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    tid,
+                    request.display_name,
+                    request.execution_mode,
+                    request.stripe_api_key,
+                    request.stripe_webhook_secret,
+                    now,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO ledger_head (tenant_id, row_count, last_record_hash) VALUES (?, 0, ?)",
+                (tid, genesis_hash_for_tenant(tid)),
+            )
+            self._seed_policy_in_txn(conn, tid, initial_policy)
+        return self.get_tenant(tid)
+
+    def get_tenant(self, tenant_id: str) -> TenantConfig:
+        tid = validate_tenant_id(tenant_id)
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM tenants WHERE tenant_id = ?", (tid,)).fetchone()
+            if row is None:
+                raise TenantNotFoundError(tid)
+            active = conn.execute(
+                "SELECT policy_version FROM tenant_active_policy WHERE tenant_id = ?", (tid,)
+            ).fetchone()
+        return TenantConfig(
+            tenant_id=row["tenant_id"],
+            display_name=row["display_name"],
+            execution_mode=row["execution_mode"],
+            stripe_api_key_configured=bool(row["stripe_api_key"]),
+            stripe_webhook_secret_configured=bool(row["stripe_webhook_secret"]),
+            active_policy_version=active["policy_version"] if active else None,
+            created_at=row["created_at"],
+        )
+
+    def get_tenant_runtime_secrets(self, tenant_id: str) -> dict[str, Any]:
+        tid = validate_tenant_id(tenant_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT execution_mode, stripe_api_key, stripe_webhook_secret FROM tenants WHERE tenant_id = ?",
+                (tid,),
+            ).fetchone()
+        if row is None:
+            raise TenantNotFoundError(tid)
+        return dict(row)
+
+    def list_tenants(self) -> list[TenantConfig]:
+        with self._connect() as conn:
+            tids = [r["tenant_id"] for r in conn.execute("SELECT tenant_id FROM tenants ORDER BY created_at, tenant_id")]
+        return [self.get_tenant(t) for t in tids]
+
+    def issue_api_key(self, tenant_id: str, request: ApiKeyCreateRequest) -> ApiKeyIssued:
+        tid = validate_tenant_id(tenant_id)
+        raw_key = f"rg_live_{tid}_{secrets.token_urlsafe(24)}"
+        key_id = f"key_{secrets.token_hex(8)}"
+        key_prefix = raw_key[:18]
+        digest = hash_api_key(raw_key)
+        now = _utc_now_iso()
+        with self._write_txn() as conn:
+            if conn.execute("SELECT 1 FROM tenants WHERE tenant_id = ?", (tid,)).fetchone() is None:
+                raise TenantNotFoundError(tid)
+            conn.execute(
+                "INSERT INTO tenant_api_keys (key_id, tenant_id, name, role, key_prefix, key_hash, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (key_id, tid, request.name, request.role, key_prefix, digest, now),
+            )
+        return ApiKeyIssued(
+            key_id=key_id,
+            tenant_id=tid,
+            name=request.name,
+            role=request.role,
+            key_prefix=key_prefix,
+            created_at=now,
+            revoked_at=None,
+            raw_api_key=raw_key,
+        )
+
+    def authenticate_api_key(self, raw_key: str) -> AuthenticatedPrincipal | None:
+        if not raw_key:
+            return None
+        candidate = hash_api_key(raw_key)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT key_id, tenant_id, role, key_hash, revoked_at FROM tenant_api_keys WHERE key_hash = ?",
+                (candidate,),
+            ).fetchone()
+        if row is None or row["revoked_at"] is not None:
+            return None
+        if not secrets.compare_digest(row["key_hash"].encode("utf-8"), candidate.encode("utf-8")):
+            return None
+        return AuthenticatedPrincipal(
+            tenant_id=row["tenant_id"],
+            role=row["role"],
+            actor_id=row["key_id"],
+            is_master=False,
+        )
+
+    def list_api_keys(self, tenant_id: str) -> list[ApiKeyRecord]:
+        tid = validate_tenant_id(tenant_id)
+        with self._connect() as conn:
+            if conn.execute("SELECT 1 FROM tenants WHERE tenant_id = ?", (tid,)).fetchone() is None:
+                raise TenantNotFoundError(tid)
+            rows = conn.execute(
+                "SELECT key_id, tenant_id, name, role, key_prefix, created_at, revoked_at "
+                "FROM tenant_api_keys WHERE tenant_id = ? ORDER BY created_at, key_id",
+                (tid,),
+            ).fetchall()
+        return [ApiKeyRecord.model_validate(dict(r)) for r in rows]
+
+    def revoke_api_key(self, key_id: str, *, tenant_id: str | None = None) -> bool:
+        now = _utc_now_iso()
+        with self._write_txn() as conn:
+            if tenant_id is not None:
+                tid = validate_tenant_id(tenant_id)
+                cur = conn.execute(
+                    "UPDATE tenant_api_keys SET revoked_at = ? WHERE key_id = ? AND tenant_id = ? AND revoked_at IS NULL",
+                    (now, key_id, tid),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE tenant_api_keys SET revoked_at = ? WHERE key_id = ? AND revoked_at IS NULL",
+                    (now, key_id),
+                )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------ #
+    # Live Immutable Policy Versioning
+    # ------------------------------------------------------------------ #
+    def get_active_policy(self, *, tenant_id: str = "default") -> PolicyConfig | None:
+        tid = validate_tenant_id(tenant_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT p.policy_json FROM tenant_active_policy a "
+                "JOIN policies p ON p.tenant_id = a.tenant_id AND p.policy_version = a.policy_version "
+                "WHERE a.tenant_id = ?",
+                (tid,),
+            ).fetchone()
+        return None if row is None else PolicyConfig.model_validate_json(row["policy_json"])
+
+    def publish_policy(
+        self,
+        policy: PolicyConfig,
+        *,
+        tenant_id: str = "default",
+        created_by: str = "admin",
+        activate: bool = True,
+    ) -> PolicyVersionRecord:
+        tid = validate_tenant_id(tenant_id)
+        now = _utc_now_iso()
+        serialized = canonical_json(policy.model_dump(mode="python"))
+        with self._write_txn() as conn:
+            if conn.execute("SELECT 1 FROM tenants WHERE tenant_id = ?", (tid,)).fetchone() is None:
+                raise TenantNotFoundError(tid)
+            existing = conn.execute(
+                "SELECT 1 FROM policies WHERE tenant_id = ? AND policy_version = ?",
+                (tid, policy.policy_version),
+            ).fetchone()
+            if existing is not None:
+                raise PolicyVersionConflictError(
+                    f"policy_version '{policy.policy_version}' already exists for tenant '{tid}'"
+                )
+            conn.execute(
+                "INSERT INTO policies (tenant_id, policy_version, policy_json, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (tid, policy.policy_version, serialized, created_by, now),
+            )
+            if activate:
+                if conn.execute("SELECT 1 FROM tenant_active_policy WHERE tenant_id = ?", (tid,)).fetchone():
+                    conn.execute(
+                        "UPDATE tenant_active_policy SET policy_version = ?, activated_by = ?, activated_at = ? "
+                        "WHERE tenant_id = ?",
+                        (policy.policy_version, created_by, now, tid),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO tenant_active_policy (tenant_id, policy_version, activated_by, activated_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (tid, policy.policy_version, created_by, now),
+                    )
+            active_row = conn.execute(
+                "SELECT policy_version FROM tenant_active_policy WHERE tenant_id = ?", (tid,)
+            ).fetchone()
+            is_active = bool(active_row and active_row["policy_version"] == policy.policy_version)
+        return PolicyVersionRecord(
+            tenant_id=tid,
+            policy_version=policy.policy_version,
+            is_active=is_active,
+            policy=policy,
+            created_by=created_by,
+            created_at=now,
+        )
+
+    def activate_policy(
+        self, policy_version: str, *, tenant_id: str = "default", activated_by: str = "admin"
+    ) -> PolicyVersionRecord:
+        tid = validate_tenant_id(tenant_id)
+        now = _utc_now_iso()
+        with self._write_txn() as conn:
+            row = conn.execute(
+                "SELECT policy_json, created_by, created_at FROM policies WHERE tenant_id = ? AND policy_version = ?",
+                (tid, policy_version),
+            ).fetchone()
+            if row is None:
+                raise PolicyNotFoundError(f"unknown policy_version '{policy_version}' for tenant '{tid}'")
+            if conn.execute("SELECT 1 FROM tenant_active_policy WHERE tenant_id = ?", (tid,)).fetchone():
+                conn.execute(
+                    "UPDATE tenant_active_policy SET policy_version = ?, activated_by = ?, activated_at = ? "
+                    "WHERE tenant_id = ?",
+                    (policy_version, activated_by, now, tid),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO tenant_active_policy (tenant_id, policy_version, activated_by, activated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (tid, policy_version, activated_by, now),
+                )
+        return PolicyVersionRecord(
+            tenant_id=tid,
+            policy_version=policy_version,
+            is_active=True,
+            policy=PolicyConfig.model_validate_json(row["policy_json"]),
+            created_by=row["created_by"],
+            created_at=row["created_at"],
+        )
+
+    def list_policies(self, *, tenant_id: str = "default") -> list[PolicyVersionRecord]:
+        tid = validate_tenant_id(tenant_id)
+        with self._connect() as conn:
+            active_row = conn.execute(
+                "SELECT policy_version FROM tenant_active_policy WHERE tenant_id = ?", (tid,)
+            ).fetchone()
+            active_ver = active_row["policy_version"] if active_row else None
+            rows = conn.execute(
+                "SELECT policy_version, policy_json, created_by, created_at FROM policies "
+                "WHERE tenant_id = ? ORDER BY id DESC",
+                (tid,),
+            ).fetchall()
+        return [
+            PolicyVersionRecord(
+                tenant_id=tid,
+                policy_version=r["policy_version"],
+                is_active=(r["policy_version"] == active_ver),
+                policy=PolicyConfig.model_validate_json(r["policy_json"]),
+                created_by=r["created_by"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------ #
+    # Usage Telemetry Store
+    # ------------------------------------------------------------------ #
+    def ingest_usage(self, request: UsageIngestRequest, *, tenant_id: str = "default") -> UsageIngestResponse:
+        tid = validate_tenant_id(tenant_id)
+        synced_dt = request.synced_at or datetime.now(timezone.utc)
+        synced_iso = synced_dt.astimezone(timezone.utc).isoformat()
+        now_iso = _utc_now_iso()
+        inserted = 0
+        duplicates = 0
+        customers: set[str] = set()
+        if request.customer_id:
+            customers.add(request.customer_id)
+
+        with self._write_txn() as conn:
+            if conn.execute("SELECT 1 FROM tenants WHERE tenant_id = ?", (tid,)).fetchone() is None:
+                raise TenantNotFoundError(tid)
+            for ev in request.events:
+                customers.add(ev.customer_id)
+                exists = conn.execute(
+                    "SELECT 1 FROM usage_events WHERE tenant_id = ? AND event_id = ?",
+                    (tid, ev.event_id),
+                ).fetchone()
+                if exists is not None:
+                    duplicates += 1
+                    continue
+                occ_utc = ev.occurred_at.astimezone(timezone.utc)
+                conn.execute(
+                    "INSERT INTO usage_events (tenant_id, event_id, customer_id, occurred_at, "
+                    "occurred_at_unix, event_type, ingested_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        tid,
+                        ev.event_id,
+                        ev.customer_id,
+                        occ_utc.isoformat(),
+                        occ_utc.timestamp(),
+                        ev.event_type,
+                        now_iso,
+                    ),
+                )
+                inserted += 1
+
+            for cid in sorted(customers):
+                cur_sync = conn.execute(
+                    "SELECT last_synced_at FROM customer_usage_sync WHERE tenant_id = ? AND customer_id = ?",
+                    (tid, cid),
+                ).fetchone()
+                if cur_sync is None:
+                    conn.execute(
+                        "INSERT INTO customer_usage_sync (tenant_id, customer_id, last_synced_at) VALUES (?, ?, ?)",
+                        (tid, cid, synced_iso),
+                    )
+                else:
+                    prev_dt = datetime.fromisoformat(cur_sync["last_synced_at"])
+                    if synced_dt >= prev_dt:
+                        conn.execute(
+                            "UPDATE customer_usage_sync SET last_synced_at = ? WHERE tenant_id = ? AND customer_id = ?",
+                            (synced_iso, tid, cid),
+                        )
+
+        return UsageIngestResponse(
+            tenant_id=tid,
+            inserted_count=inserted,
+            duplicate_count=duplicates,
+            customers_synced=sorted(customers),
+            synced_at=synced_iso,
+        )
+
+    def resolve_usage_signals(
+        self,
+        customer_id: str,
+        *,
+        renewal_paid_at: datetime,
+        requested_at: datetime,
+        tenant_id: str = "default",
+    ) -> UsageSignalSnapshot:
+        tid = validate_tenant_id(tenant_id)
+        start_ts = renewal_paid_at.astimezone(timezone.utc).timestamp()
+        end_ts = requested_at.astimezone(timezone.utc).timestamp()
+        with self._connect() as conn:
+            sync_row = conn.execute(
+                "SELECT last_synced_at FROM customer_usage_sync WHERE tenant_id = ? AND customer_id = ?",
+                (tid, customer_id),
+            ).fetchone()
+            if sync_row is None:
+                return UsageSignalSnapshot(customer_id=customer_id, has_sync_record=False)
+            cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM usage_events "
+                    "WHERE tenant_id = ? AND customer_id = ? AND occurred_at_unix >= ? AND occurred_at_unix <= ?",
+                    (tid, customer_id, start_ts, end_ts),
+                ).fetchone()[0]
+            )
+        return UsageSignalSnapshot(
+            customer_id=customer_id,
+            has_sync_record=True,
+            post_renewal_usage_events=cnt,
+            usage_synced_at=datetime.fromisoformat(sync_row["last_synced_at"]).astimezone(timezone.utc),
+        )
+
+    # ------------------------------------------------------------------ #
+    # Core Audit Ledger & Reconciliations
+    # ------------------------------------------------------------------ #
+    def record_decision(
+        self,
+        engine_input: EngineInput,
+        verdict: EligibilityVerdict,
+        *,
+        tenant_id: str = "default",
+    ) -> tuple[EligibilityVerdict, bool]:
+        """Idempotently append a decision to ``tenant_id``'s hash chain."""
+        tid = validate_tenant_id(tenant_id)
+        genesis = genesis_hash_for_tenant(tid)
         with self._write_txn() as conn:
             existing = conn.execute(
-                "SELECT verdict_json FROM audit_ledger WHERE decision_id = ?", (verdict.decision_id,)
+                "SELECT verdict_json FROM audit_ledger WHERE tenant_id = ? AND decision_id = ?",
+                (tid, verdict.decision_id),
             ).fetchone()
             if existing is not None:
                 return EligibilityVerdict.model_validate_json(existing["verdict_json"]), False
 
-            head = conn.execute("SELECT row_count, last_record_hash FROM ledger_head WHERE id = 1").fetchone()
-            tail = conn.execute(
-                "SELECT record_hash FROM audit_ledger ORDER BY id DESC LIMIT 1"
+            head = conn.execute(
+                "SELECT row_count, last_record_hash FROM ledger_head WHERE tenant_id = ?", (tid,)
             ).fetchone()
-            tail_hash = tail["record_hash"] if tail is not None else GENESIS_HASH
+            tail = conn.execute(
+                "SELECT record_hash FROM audit_ledger WHERE tenant_id = ? ORDER BY id DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            tail_hash = tail["record_hash"] if tail is not None else genesis
             if head is None or head["last_record_hash"] != tail_hash:
                 raise LedgerIntegrityError("ledger_head does not match chain tail; refusing to append")
 
@@ -202,40 +754,54 @@ class Ledger:
             }
             record_hash = compute_record_hash(prev_hash, record)
             conn.execute(
-                f"INSERT INTO audit_ledger ({', '.join(HASHED_COLUMNS)}, record_hash, created_at) "
-                f"VALUES ({', '.join('?' for _ in HASHED_COLUMNS)}, ?, ?)",
-                (*[record[c] for c in HASHED_COLUMNS], record_hash, _utc_now_iso()),
+                f"INSERT INTO audit_ledger (tenant_id, {', '.join(HASHED_COLUMNS)}, record_hash, created_at) "
+                f"VALUES (?, {', '.join('?' for _ in HASHED_COLUMNS)}, ?, ?)",
+                (tid, *[record[c] for c in HASHED_COLUMNS], record_hash, _utc_now_iso()),
             )
             conn.execute(
-                "UPDATE ledger_head SET row_count = row_count + 1, last_record_hash = ? WHERE id = 1",
-                (record_hash,),
+                "UPDATE ledger_head SET row_count = row_count + 1, last_record_hash = ? WHERE tenant_id = ?",
+                (record_hash, tid),
             )
             return verdict, True
 
-    def get_verdict(self, decision_id: str) -> EligibilityVerdict | None:
+    def get_verdict(self, decision_id: str, *, tenant_id: str = "default") -> EligibilityVerdict | None:
+        tid = validate_tenant_id(tenant_id)
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT verdict_json FROM audit_ledger WHERE decision_id = ?", (decision_id,)
+                "SELECT verdict_json FROM audit_ledger WHERE tenant_id = ? AND decision_id = ?",
+                (tid, decision_id),
             ).fetchone()
         return None if row is None else EligibilityVerdict.model_validate_json(row["verdict_json"])
 
-    def row_count(self) -> int:
+    def row_count(self, *, tenant_id: str = "default") -> int:
+        tid = validate_tenant_id(tenant_id)
         with self._connect() as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM audit_ledger").fetchone()[0])
+            return int(
+                conn.execute("SELECT COUNT(*) FROM audit_ledger WHERE tenant_id = ?", (tid,)).fetchone()[0]
+            )
 
     # ------------------------------------------------------------------ #
-    def add_reconciliation(self, decision_id: str, request: ReconciliationRequest) -> ReconciliationRecord:
+    def add_reconciliation(
+        self,
+        decision_id: str,
+        request: ReconciliationRequest,
+        *,
+        tenant_id: str = "default",
+    ) -> ReconciliationRecord:
+        tid = validate_tenant_id(tenant_id)
         with self._write_txn() as conn:
             exists = conn.execute(
-                "SELECT 1 FROM audit_ledger WHERE decision_id = ?", (decision_id,)
+                "SELECT 1 FROM audit_ledger WHERE tenant_id = ? AND decision_id = ?",
+                (tid, decision_id),
             ).fetchone()
             if exists is None:
                 raise DecisionNotFoundError(decision_id)
             reconciled_at = _utc_now_iso()
             cursor = conn.execute(
-                "INSERT INTO reconciliations (decision_id, stripe_refund_id, actual_stripe_status, reviewer_id, "
-                "override_verdict, override_reason, reconciled_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO reconciliations (tenant_id, decision_id, stripe_refund_id, actual_stripe_status, "
+                "reviewer_id, override_verdict, override_reason, reconciled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
+                    tid,
                     decision_id,
                     request.stripe_refund_id,
                     request.actual_stripe_status,
@@ -250,22 +816,34 @@ class Ledger:
             id=new_id, decision_id=decision_id, reconciled_at=reconciled_at, **request.model_dump()
         )
 
-    def list_reconciliations(self, decision_id: str | None = None) -> list[ReconciliationRecord]:
-        sql = "SELECT * FROM reconciliations"
-        params: tuple[Any, ...] = ()
+    def list_reconciliations(
+        self, decision_id: str | None = None, *, tenant_id: str = "default"
+    ) -> list[ReconciliationRecord]:
+        tid = validate_tenant_id(tenant_id)
+        sql = (
+            "SELECT id, decision_id, stripe_refund_id, actual_stripe_status, reviewer_id, "
+            "override_verdict, override_reason, reconciled_at FROM reconciliations WHERE tenant_id = ?"
+        )
+        params: list[Any] = [tid]
         if decision_id is not None:
-            sql += " WHERE decision_id = ?"
-            params = (decision_id,)
+            sql += " AND decision_id = ?"
+            params.append(decision_id)
         sql += " ORDER BY id"
         with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(sql, tuple(params)).fetchall()
         return [ReconciliationRecord.model_validate(dict(r)) for r in rows]
 
-    def list_decisions(self, verdict: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
-        sql = "SELECT id, decision_id, ticket_id, customer_id, verdict, verdict_json, created_at FROM audit_ledger"
-        params: list[Any] = []
+    def list_decisions(
+        self, verdict: str | None = None, limit: int = 200, *, tenant_id: str = "default"
+    ) -> list[dict[str, Any]]:
+        tid = validate_tenant_id(tenant_id)
+        sql = (
+            "SELECT id, decision_id, ticket_id, customer_id, verdict, verdict_json, created_at "
+            "FROM audit_ledger WHERE tenant_id = ?"
+        )
+        params: list[Any] = [tid]
         if verdict is not None:
-            sql += " WHERE verdict = ?"
+            sql += " AND verdict = ?"
             params.append(verdict)
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(int(limit))
@@ -284,23 +862,84 @@ class Ledger:
             for r in rows
         ]
 
+    def export_tenant_snapshot(self, *, tenant_id: str = "default") -> dict[str, Any]:
+        """Consistent snapshot of a tenant's chain, reconciliations, and policies for signed audit export."""
+        tid = validate_tenant_id(tenant_id)
+        genesis = genesis_hash_for_tenant(tid)
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            try:
+                rows = conn.execute(
+                    f"SELECT id, {', '.join(HASHED_COLUMNS)}, record_hash, created_at "
+                    "FROM audit_ledger WHERE tenant_id = ? ORDER BY id",
+                    (tid,),
+                ).fetchall()
+                head = conn.execute(
+                    "SELECT row_count, last_record_hash FROM ledger_head WHERE tenant_id = ?", (tid,)
+                ).fetchone()
+                recs = conn.execute(
+                    "SELECT id, decision_id, stripe_refund_id, actual_stripe_status, reviewer_id, "
+                    "override_verdict, override_reason, reconciled_at "
+                    "FROM reconciliations WHERE tenant_id = ? ORDER BY id",
+                    (tid,),
+                ).fetchall()
+                pols = conn.execute(
+                    "SELECT policy_version, policy_json, created_by, created_at "
+                    "FROM policies WHERE tenant_id = ? ORDER BY id",
+                    (tid,),
+                ).fetchall()
+            finally:
+                conn.execute("COMMIT")
+
+        verification = verify_chain_rows(rows, head, expected_genesis=genesis)
+        return {
+            "tenant_id": tid,
+            "genesis_hash": genesis,
+            "ledger_head": dict(head) if head is not None else None,
+            "chain_verification": {
+                "valid": verification.valid,
+                "rows_checked": verification.rows_checked,
+                "errors": verification.errors,
+            },
+            "decisions": [dict(r) for r in rows],
+            "reconciliations": [dict(r) for r in recs],
+            "policies": [
+                {
+                    "policy_version": p["policy_version"],
+                    "policy": json.loads(p["policy_json"]),
+                    "created_by": p["created_by"],
+                    "created_at": p["created_at"],
+                }
+                for p in pols
+            ],
+        }
+
     # ------------------------------------------------------------------ #
-    def metrics(self, avg_review_minutes: float = 4.0) -> dict[str, Any]:
+    def metrics(self, avg_review_minutes: float = 4.0, *, tenant_id: str = "default") -> dict[str, Any]:
+        tid = validate_tenant_id(tenant_id)
         with self._connect() as conn:
             conn.execute("BEGIN")  # consistent snapshot across the reads
             try:
-                total = int(conn.execute("SELECT COUNT(*) FROM audit_ledger").fetchone()[0])
+                total = int(
+                    conn.execute("SELECT COUNT(*) FROM audit_ledger WHERE tenant_id = ?", (tid,)).fetchone()[0]
+                )
                 automated = int(
                     conn.execute(
-                        "SELECT COUNT(*) FROM audit_ledger WHERE verdict IN ('AUTO_APPROVE','AUTO_DENY')"
+                        "SELECT COUNT(*) FROM audit_ledger "
+                        "WHERE tenant_id = ? AND verdict IN ('AUTO_APPROVE','AUTO_DENY')",
+                        (tid,),
                     ).fetchone()[0]
                 )
                 escalated = conn.execute(
-                    "SELECT verdict_json FROM audit_ledger WHERE verdict = 'ESCALATE_TO_HUMAN' ORDER BY id"
+                    "SELECT verdict_json FROM audit_ledger "
+                    "WHERE tenant_id = ? AND verdict = 'ESCALATE_TO_HUMAN' ORDER BY id",
+                    (tid,),
                 ).fetchall()
                 overrides = int(
                     conn.execute(
-                        "SELECT COUNT(DISTINCT decision_id) FROM reconciliations WHERE override_verdict IS NOT NULL"
+                        "SELECT COUNT(DISTINCT decision_id) FROM reconciliations "
+                        "WHERE tenant_id = ? AND override_verdict IS NOT NULL",
+                        (tid,),
                     ).fetchone()[0]
                 )
             finally:
@@ -322,54 +961,65 @@ class Ledger:
         }
 
     # ------------------------------------------------------------------ #
-    def verify_hash_chain(self) -> ChainVerification:
-        """Walk the chain in id order and cross-check ``ledger_head``.
-
-        Detects: row modification, mid-chain deletion, tail deletion,
-        reordering and forged insertion.
-        """
-        errors: list[str] = []
+    def verify_hash_chain(self, *, tenant_id: str = "default") -> ChainVerification:
+        """Walk ``tenant_id``'s chain in id order and cross-check ``ledger_head``."""
+        tid = validate_tenant_id(tenant_id)
         with self._connect() as conn:
             conn.execute("BEGIN")
             try:
                 rows = conn.execute(
-                    f"SELECT id, {', '.join(HASHED_COLUMNS)}, record_hash FROM audit_ledger ORDER BY id"
+                    f"SELECT id, {', '.join(HASHED_COLUMNS)}, record_hash "
+                    "FROM audit_ledger WHERE tenant_id = ? ORDER BY id",
+                    (tid,),
                 ).fetchall()
-                head = conn.execute("SELECT row_count, last_record_hash FROM ledger_head WHERE id = 1").fetchone()
+                head = conn.execute(
+                    "SELECT row_count, last_record_hash FROM ledger_head WHERE tenant_id = ?", (tid,)
+                ).fetchone()
             finally:
                 conn.execute("COMMIT")
 
-        expected_prev = GENESIS_HASH
-        for row in rows:
-            if row["prev_hash"] != expected_prev:
-                errors.append(
-                    f"row id={row['id']}: prev_hash link broken (expected {expected_prev[:12]}…, "
-                    f"found {row['prev_hash'][:12]}…) — deletion, reordering or insertion"
-                )
-            payload = {c: row[c] for c in HASHED_COLUMNS}
-            recomputed = compute_record_hash(row["prev_hash"], payload)
-            if recomputed != row["record_hash"]:
-                errors.append(f"row id={row['id']}: record_hash mismatch — row content modified or forged")
-            try:
-                stored = json.loads(row["verdict_json"])
-                if stored.get("decision_id") != row["decision_id"] or stored.get("verdict") != row["verdict"]:
-                    errors.append(f"row id={row['id']}: verdict_json inconsistent with row columns")
-            except (TypeError, ValueError):
-                errors.append(f"row id={row['id']}: verdict_json is not valid JSON")
-            expected_prev = row["record_hash"]
+        return verify_chain_rows(rows, head, expected_genesis=genesis_hash_for_tenant(tid))
 
-        if head is None:
-            errors.append("ledger_head missing")
-        else:
-            if head["row_count"] != len(rows):
-                errors.append(
-                    f"ledger_head row_count={head['row_count']} but audit_ledger has {len(rows)} rows "
-                    "— tail deletion or forged insertion"
-                )
-            if head["last_record_hash"] != expected_prev:
-                errors.append("ledger_head last_record_hash does not match chain tail — tail tampering")
 
-        return ChainVerification(valid=not errors, rows_checked=len(rows), errors=errors)
+def verify_chain_rows(
+    rows: list[Any],
+    head: Any,
+    *,
+    expected_genesis: str = GENESIS_HASH,
+) -> ChainVerification:
+    """Pure hash-chain verifier shared by SQLite and PostgreSQL ledgers."""
+    errors: list[str] = []
+    expected_prev = expected_genesis
+    for row in rows:
+        if row["prev_hash"] != expected_prev:
+            errors.append(
+                f"row id={row['id']}: prev_hash link broken (expected {expected_prev[:12]}…, "
+                f"found {row['prev_hash'][:12]}…) — deletion, reordering or insertion"
+            )
+        payload = {c: row[c] for c in HASHED_COLUMNS}
+        recomputed = compute_record_hash(row["prev_hash"], payload)
+        if recomputed != row["record_hash"]:
+            errors.append(f"row id={row['id']}: record_hash mismatch — row content modified or forged")
+        try:
+            stored = json.loads(row["verdict_json"])
+            if stored.get("decision_id") != row["decision_id"] or stored.get("verdict") != row["verdict"]:
+                errors.append(f"row id={row['id']}: verdict_json inconsistent with row columns")
+        except (TypeError, ValueError):
+            errors.append(f"row id={row['id']}: verdict_json is not valid JSON")
+        expected_prev = row["record_hash"]
+
+    if head is None:
+        errors.append("ledger_head missing")
+    else:
+        if head["row_count"] != len(rows):
+            errors.append(
+                f"ledger_head row_count={head['row_count']} but audit_ledger has {len(rows)} rows "
+                "— tail deletion or forged insertion"
+            )
+        if head["last_record_hash"] != expected_prev:
+            errors.append("ledger_head last_record_hash does not match chain tail — tail tampering")
+
+    return ChainVerification(valid=not errors, rows_checked=len(rows), errors=errors)
 
 
 def _split_sql(script: str) -> list[str]:

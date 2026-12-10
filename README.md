@@ -1,145 +1,118 @@
-# RenewGate
+# RenewGate (`v0.3.0` — Multi-Tenant SaaS & AI Guardrail Edition)
 
-**Deterministic, fail-closed Subscription Renewal Refund Eligibility Engine for Stripe-based B2C/SaaS.**
+**Multi-tenant, deterministic, fail-closed Subscription Renewal Refund Eligibility, Stripe Execution & AI Support Agent Guardrail Engine for B2C/SaaS.**
 
-> ⚠️ **Pilot-grade MVP.** SQLite only, single-worker `uvicorn app.main:app --workers 1`,
-> **no Stripe SDK** (Stripe execution results are reconciled back via the API), no Docker,
-> no PostgreSQL, zero LLM calls at runtime.
+Stripe and helpdesks only enforce basic amount caps. The expensive, error-prone part of a renewal refund is checking *several systems at once*: billing timestamps, post-renewal product usage, usage telemetry freshness, prior refund history, plan tier (`monthly` vs `annual`), currency caps, and open disputes.
 
-Stripe and helpdesks already enforce simple amount caps. The expensive part of a renewal
-refund is checking *several systems at once*: the billing timestamp, post-renewal product
-usage, prior refund history and open disputes. RenewGate turns that into one deterministic
-verdict — `AUTO_APPROVE`, `AUTO_DENY` or `ESCALATE_TO_HUMAN` — with a full rule trace and a
-tamper-evident audit trail. Missing, stale or anomalous data never auto-approves; it
-escalates with an exact reason code.
+RenewGate turns that into one deterministic verdict — `AUTO_APPROVE`, `AUTO_DENY`, or `ESCALATE_TO_HUMAN` — with zero LLM calls at runtime, a full rule trace, **per-tenant hash-chained audit trails**, **Shadow -> Live Stripe execution**, **Helpdesk automation webhooks**, **HMAC-signed compliance exports**, and a built-in **MCP Server** for AI customer support agents.
+
+---
+
+## Commercial SaaS & AI Guardrail Capabilities (`v0.3.0`)
+
+1. **Multi-Tenancy & Scoped RBAC API Keys:**
+   * Full tenant isolation (`tenant_id`) across PostgreSQL and SQLite, with tenant-bound genesis hashes (`sha256("renewgate:genesis:" + tenant_id)`) so cross-tenant row tampering breaks `verify_hash_chain()`.
+   * SHA-256 hashed tenant API keys (`rg_live_<tenant>_<secret>`) with 4 least-privilege roles: `admin`, `evaluator`, `reviewer`, and `auditor`.
+2. **Live Immutable Policy Studio (Zero-Restart Updates):**
+   * Append-only `policies` version registry enforced by database triggers. Publish and activate new multi-currency & plan-tier policies (`POST /v1/policies`, `POST /v1/policies/{version}/activate`) live without restarting workers.
+3. **Usage Telemetry Store & Fail-Closed Auto-Resolution:**
+   * Stream product usage events or heartbeats via `POST /v1/usage/events`. When tickets arrive without manual usage counts, RenewGate automatically counts post-renewal events; if a customer has never been synced, it stays `None` and escalates safely (`STALE_OR_MISSING_USAGE`).
+4. **Direct Stripe Shadow -> Live Execution & Zendesk/Intercom Adapter:**
+   * `POST /v1/evaluate/stripe` fetches invoice, charge, 12-month refund history, open disputes and the plan tier directly from Stripe, takes usage from the telemetry store and the request time from the server clock, runs `decision_only`, `shadow` (`not_executed`), or `live` (`Idempotency-Key: renewgate_{decision_id}`), and reconciles signed `POST /v1/webhooks/stripe/{tenant_id}` events.
+   * `POST /v1/integrations/helpdesk/evaluate` returns ready-to-apply Zendesk/Intercom tags, timeline internal notes, ticket status, and customer reply templates.
+5. **MCP Server for AI Customer Support Agents (`python -m mcp_server`):**
+   * Stdio JSON-RPC 2.0 Model Context Protocol server exposing `evaluate_renewal_refund`, `get_active_refund_policy`, `ingest_usage_events`, and `verify_audit_chain`. `evaluate_renewal_refund` accepts only a ticket ID and Stripe invoice/charge ID (plus an optional recent `requested_at`); any agent-supplied billing, usage or plan-tier fact is refused.
+6. **HMAC-Signed CFO Audit Bundles:**
+   * `GET /v1/audit/export` exports a cryptographically signed JSON compliance bundle verifiable offline via `python scripts/verify_audit_bundle.py bundle.json --key <secret>`.
+
+---
+
+## Security Model (what may move money)
+
+* **Only server-verified facts can trigger execution.** `shadow`/`live` execution applies only to `POST /v1/evaluate/stripe` and the helpdesk endpoint with `lookup_from_stripe=true`, where billing facts and plan tier come from Stripe, usage from the telemetry store, and `requested_at` from the server clock (a caller value must be within `RENEWGATE_MAX_REQUEST_AGE_MINUTES`, default 15, and not in the future).
+* **Caller-supplied facts are advisory.** `POST /v1/evaluate` and helpdesk `lookup_from_stripe=false` are always decision-only (`X-RenewGate-Execution: decision-only`), whatever the tenant's execution mode.
+* **Authentication is on by default.** `RENEWGATE_REQUIRE_AUTH` defaults to `true`; the gateway refuses to start in `live` mode (or with any `live` tenant in its database) when auth is disabled, and refuses the `.env.example` placeholder key.
+* **The dashboard holds no credentials.** Operators type their own (tenant-scoped) key; the gateway URL is fixed by `RENEWGATE_API_URL`; Docker Compose binds the dashboard to `127.0.0.1` by default.
+
+---
 
 ## Quickstart
 
-Requires Python 3.12+.
+### Option A — Production Stack (Docker + PostgreSQL + Multi-Worker API + Dashboard)
+
+```bash
+cp .env.example .env   # then replace RENEWGATE_API_KEY (and the other secrets) with real random values
+docker compose up --build -d
+```
+
+* FastAPI Gateway & OpenAPI Docs: `http://127.0.0.1:8000/docs`
+* Streamlit SaaS & Pilot Console: `http://127.0.0.1:8501`
+
+### Option B — Local Development (Python 3.12+ & SQLite)
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-```
-
-```bash
 pip install -r requirements.txt
-```
-
-```bash
-python scripts/generate_sample_dataset.py
-```
-
-```bash
 pytest -v
-```
-
-```bash
-uvicorn app.main:app --workers 1 --port 8000
-```
-
-```bash
+# Local dev without a key (decision_only / shadow only); otherwise set RENEWGATE_API_KEY
+RENEWGATE_REQUIRE_AUTH=false uvicorn app.main:app --workers 1 --port 8000
 streamlit run dashboard/app.py
 ```
 
-The dashboard expects the API at `http://127.0.0.1:8000` (override with `RENEWGATE_API_URL`).
-If the API is offline, flip **"Use in-process engine (API offline fallback)"** in the sidebar
-(or set `RENEWGATE_DASHBOARD_OFFLINE=true`); evaluations then run locally with no ledger writes.
+### Connecting an AI Support Agent via MCP (`stdio`)
+
+```json
+{
+  "mcpServers": {
+    "renewgate": {
+      "command": "python",
+      "args": ["-m", "mcp_server"],
+      "env": {
+        "RENEWGATE_API_URL": "http://127.0.0.1:8000",
+        "RENEWGATE_API_KEY": "rg_live_acme_your_evaluator_key"
+      }
+    }
+  }
+}
+```
+
+---
 
 ## Configuration
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `RENEWGATE_POLICY_PATH` | `<project_root>/policy/v1.0.0.json` | Relative paths resolve against the project root, never the CWD. |
-| `RENEWGATE_DB_PATH` | `<project_root>/renewgate.db` | SQLite, WAL mode. |
-| `RENEWGATE_REQUIRE_AUTH` | `false` | `true` requires `X-API-Key` on every `/v1/*` route. An unparseable value aborts startup. |
-| `RENEWGATE_API_KEY` | — | Required when auth is on: **startup fails** if missing/empty. Compared with `secrets.compare_digest`. |
-| `RENEWGATE_API_URL` | `http://127.0.0.1:8000` | Dashboard only. |
+| `RENEWGATE_DATABASE_URL` | — | `postgresql://...` enables multi-worker `PostgresLedger` with `FOR UPDATE` per-tenant locking. |
+| `RENEWGATE_DB_PATH` | `<project_root>/renewgate.db` | SQLite WAL ledger used when `RENEWGATE_DATABASE_URL` is unset (auto-migrates legacy DBs). |
+| `RENEWGATE_POLICY_PATH` | `<project_root>/policy/v1.0.0.json` | Seed policy for `default` tenant (`policy/v1.1.0.json` includes `usd`/`eur`/`gbp` + `monthly`/`annual`). |
+| `RENEWGATE_EXECUTION_MODE` | `decision_only` | Default tenant mode: `decision_only`, `shadow`, or `live`. |
+| `RENEWGATE_REQUIRE_AUTH` | `true` | Requires master or tenant `X-API-Key` on all `/v1/*` routes (except Stripe webhooks). `false` is for local dev only and is refused in `live` mode. |
+| `RENEWGATE_API_KEY` | — | Platform master key (required when `RENEWGATE_REQUIRE_AUTH=true`; the `.env.example` placeholder is refused). |
+| `RENEWGATE_MAX_REQUEST_AGE_MINUTES` | `15` | How far a caller-supplied `requested_at` may lag server time on Stripe-verified evaluations; older requests get HTTP 422 and go to a human. |
+| `RENEWGATE_STRIPE_API_KEY` | — | Default tenant Stripe secret key (`sk_test_...` / `sk_live_...`). |
+| `RENEWGATE_STRIPE_WEBHOOK_SECRET` | — | Default tenant `whsec_...` secret for `Stripe-Signature` HMAC-SHA256 verification. |
+| `RENEWGATE_AUDIT_SIGNING_KEY` | — | Secret key used by `GET /v1/audit/export` and `scripts/verify_audit_bundle.py`. |
 
-## Architecture
+---
 
-```
-engine/      canonical_json, two-layer Pydantic models, evaluate(), backtest, fail-closed CSV parser
-ledger/      append-only SQLite hash-chained audit ledger, ledger_head, reconciliations, metrics
-app/         FastAPI gateway (create_app factory; config validated at startup)
-dashboard/   Streamlit pilot/demo UI
-policy/      v1.0.0.json
-scripts/     generate_sample_dataset.py (seed=42, self-verifying)
-data/        sample_renewal_tickets.csv (100 anonymized tickets)
-tests/       pytest suite
-```
+## API Overview
 
-**Two-layer validation.** `RefundEvaluationRequest` (boundary DTO, `strict=False`) parses
-ISO-8601, rejects naive datetimes and out-of-range amounts (HTTP 422) and normalizes every
-datetime to UTC. `EngineInput` (`strict=True`) accepts only validated UTC `datetime`s and
-strict primitives. `canonical_json()` (sorted keys, compact separators, UTC `.isoformat()`) is
-the single serializer for `decision_id`, `record_hash` and snapshots, so `+03:00` and `Z`
-representations of the same instant yield the same `decision_id`.
-
-### Rules (all always evaluated, in this order)
-
-| Rule | Effect | Triggers when |
+| Method & Path | Roles | Purpose |
 | --- | --- | --- |
-| `OPEN_DISPUTE_DETECTED` | ESCALATE | `has_open_dispute` |
-| `TIMESTAMP_ANOMALY` | ESCALATE | `requested_at < renewal_paid_at` |
-| `CURRENCY_MISMATCH` | ESCALATE | `currency.lower() != "usd"` |
-| `RENEWAL_WINDOW_EXCEEDED` | DENY | `requested_at - renewal_paid_at > renewal_window_hours` |
-| `PRIOR_REFUND_IN_CYCLE` | DENY | `prior_refund_in_cycle` |
-| `USAGE_TIMESTAMP_ANOMALY` | ESCALATE | `usage_synced_at > requested_at` |
-| `STALE_OR_MISSING_USAGE` | ESCALATE | usage events/sync time missing, or sync older than `usage_data_freshness_minutes` |
-| `REPEAT_REFUND_LIMIT_EXCEEDED` | ESCALATE | `prior_refunds_last_12m > max_prior_refunds_12m` |
-| `AMOUNT_EXCEEDS_AUTO_LIMIT` | ESCALATE | `amount_cents > max_auto_refund_cents` |
-| `POST_RENEWAL_USAGE_EXCEEDED` | DENY | `post_renewal_usage_events > post_renewal_usage_limit` |
-
-**Precedence:** (1) dispute / timestamp / currency → ESCALATE; (2) window / prior-in-cycle →
-DENY (these don't depend on usage, so stale usage can't block them); (3) any other escalation →
-ESCALATE; (4) usage exceeded → DENY; (5) otherwise APPROVE.
-
-`decision_id = "dec_" + sha256(f"{policy_version}|{ticket_id}|{canonical_json(payload)}")[:24]`.
-
-### Audit ledger
-
-* `audit_ledger` is append-only: SQLite triggers refuse UPDATE/DELETE, and every row is
-  hash-chained: `record_hash = sha256(f"{prev_hash}|{canonical_json(row without id, created_at, record_hash)}")`,
-  genesis `prev_hash = "0"*64`.
-* `ledger_head` (`row_count`, `last_record_hash`) is updated in the same `BEGIN IMMEDIATE`
-  transaction, so `verify_hash_chain()` catches tail deletion as well as modification,
-  mid-chain deletion, reordering and forged insertion. Appends refuse to run (HTTP 503) if
-  the head and the chain tail disagree.
-* Writes are serialized by a threading lock plus `BEGIN IMMEDIATE`; the idempotency check
-  and the insert run in the same transaction, so a duplicate `/v1/evaluate` replays the stored
-  `verdict_json` byte-for-byte without writing a second row.
-* Overrides and Stripe execution results live only in the append-only `reconciliations` table.
-
-## API
-
-| Method & path | Purpose |
-| --- | --- |
-| `POST /v1/evaluate` | Evaluate a live request; idempotent; appends to ledger. |
-| `POST /v1/reconcile/{decision_id}` | Append Stripe result (`stripe_refund_id`, `actual_stripe_status`) and/or reviewer override (`override_verdict`: `APPROVED`/`REJECTED`, needs `reviewer_id` + `override_reason`). |
-| `GET /v1/reconcile/{decision_id}` | Reconciliation history. |
-| `POST /v1/backtest` | JSON backtest (`tickets`, optional `policy`, `avg_review_minutes`, `hourly_agent_cost_usd`, `sample_period_days`). Read-only. |
-| `POST /v1/backtest/csv` | Multipart CSV backtest (`file`, optional `policy` as a JSON string plus the same numeric form fields). Read-only; any invalid row → 422 for the whole upload, with row numbers. |
-| `GET /v1/metrics?avg_review_minutes=4.0` | `total_decisions`, `automation_rate_pct`, `total_review_hours_saved`, `escalation_breakdown_by_reason`, `reconciled_override_count`. |
-| `GET /v1/decisions?verdict=ESCALATE_TO_HUMAN` | Escalation queue feed for the dashboard. |
-| `GET /v1/ledger/verify` | Run `verify_hash_chain()`. |
-| `GET /v1/policy`, `GET /healthz` | Loaded policy; liveness (no auth). |
-
-### Backtest CSV contract
-
-Columns: `ticket_id, customer_id, stripe_invoice_id, stripe_charge_id, amount_cents, currency,
-renewal_paid_at, requested_at, post_renewal_usage_events, usage_synced_at, prior_refund_in_cycle,
-prior_refunds_last_12m, has_open_dispute, historical_decision, historical_reviewer_notes`.
-`currency` (default `usd`) and `historical_reviewer_notes` (default `""`) are optional columns.
-Booleans accept `true/false/1/0` in any case. An empty `post_renewal_usage_events` or
-`usage_synced_at` means *missing* (`None`), never `0`. Unknown or duplicate columns are rejected.
-
-The bundled sample produces exactly **45 AUTO_APPROVE** (5 critical discrepancies),
-**30 AUTO_DENY** (5 false denials) and **25 ESCALATE_TO_HUMAN** under `v1.0.0`.
-
-## Pilot limitations
-
-* Single-writer SQLite: run one uvicorn worker. Tamper-evidence holds against anyone who can't
-  also rewrite `ledger_head`; anchor `last_record_hash` externally (e.g. a daily signed export)
-  for stronger guarantees.
-* No Stripe SDK: execute refunds in your existing tooling and post the result to `/v1/reconcile`.
-* Policy is loaded at startup; changing it means a new `policy_version` file and a restart.
+| `POST /v1/admin/tenants` | Master `admin` | Provision an isolated SaaS tenant with execution mode, Stripe credentials, and initial policy. |
+| `GET /v1/admin/tenants` | `admin` | List tenants (all for master key; self for tenant admin). |
+| `POST /v1/admin/tenants/{tid}/keys` | `admin` | Issue a scoped `admin`, `evaluator`, `reviewer`, or `auditor` API key (raw key shown once). |
+| `DELETE /v1/admin/keys/{key_id}` | `admin` | Immediately revoke an API key. |
+| `GET /v1/policy`, `GET /v1/policies` | Any role | Read active policy or list immutable policy version history. |
+| `POST /v1/policies` | `admin` | Publish a new immutable policy version (with optional immediate activation). |
+| `POST /v1/policies/{ver}/activate` | `admin` | Atomically switch the tenant's active policy version without restart. |
+| `POST /v1/usage/events` | `admin`, `evaluator` | Idempotently ingest customer product usage events and sync heartbeats. |
+| `POST /v1/evaluate` | `admin`, `evaluator` | Advisory evaluation of a caller-supplied payload (stored usage used if omitted); appended to the ledger, **never executed**. |
+| `POST /v1/evaluate/stripe` | `admin`, `evaluator` | Fetch Stripe billing/dispute/refund context and plan tier, resolve stored usage, evaluate at server time, and execute `shadow`/`live`. Rejects caller usage fields (422) and a `plan_tier` that differs from Stripe (409). |
+| `POST /v1/integrations/helpdesk/evaluate` | `admin`, `evaluator` | Evaluate Zendesk/Intercom ticket and return tags, internal note, status, and reply template (`lookup_from_stripe=false` is advisory only). |
+| `POST /v1/webhooks/stripe[/{tid}]` | `Stripe-Signature` | Verify HMAC-SHA256 webhook signature and append refund status updates to `reconciliations`. |
+| `POST /v1/reconcile/{decision_id}` | `admin`, `reviewer` | Record human reviewer override (`APPROVED`/`REJECTED`) or Stripe execution status. |
+| `GET /v1/decisions`, `GET /v1/metrics` | `admin`, `reviewer`, `auditor` | Tenant escalation queue feed and operational ROI metrics. |
+| `GET /v1/ledger/verify` | `admin`, `reviewer`, `auditor` | Verify cryptographic hash-chain integrity for the active tenant. |
+| `GET /v1/audit/export` | `admin`, `auditor` | Export HMAC-SHA256 signed JSON compliance audit bundle. |
+| `POST /v1/backtest`, `POST /v1/backtest/csv` | `admin`, `evaluator` | Read-only historical backtesting (JSON or multipart CSV). |

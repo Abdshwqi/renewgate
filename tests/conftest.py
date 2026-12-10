@@ -9,10 +9,19 @@ from typing import Any
 # Keep the module-level ``app.main.app`` (created at import) away from the
 # project's real renewgate.db and from any developer auth settings.
 _SESSION_DIR = tempfile.mkdtemp(prefix="renewgate-tests-")
+os.environ["RENEWGATE_IGNORE_DOTENV"] = "1"
 os.environ["RENEWGATE_DB_PATH"] = str(Path(_SESSION_DIR) / "import-time.db")
 os.environ["RENEWGATE_REQUIRE_AUTH"] = "false"
-os.environ.pop("RENEWGATE_API_KEY", None)
-os.environ.pop("RENEWGATE_POLICY_PATH", None)
+for _var in (
+    "RENEWGATE_API_KEY",
+    "RENEWGATE_POLICY_PATH",
+    "RENEWGATE_DATABASE_URL",
+    "RENEWGATE_EXECUTION_MODE",
+    "RENEWGATE_STRIPE_API_KEY",
+    "RENEWGATE_STRIPE_WEBHOOK_SECRET",
+    "RENEWGATE_AUDIT_SIGNING_KEY",
+):
+    os.environ.pop(_var, None)
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

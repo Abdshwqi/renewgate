@@ -44,3 +44,30 @@ def test_dashboard_live_scenarios_offline(offline_app):
         "tkt_demo_004": "AUTO_DENY",
         "tkt_demo_005": "ESCALATE_TO_HUMAN",
     }
+
+
+def test_dashboard_multicurrency_what_if_shifts_eur_escalations(monkeypatch):
+    monkeypatch.setenv("RENEWGATE_DASHBOARD_OFFLINE", "true")
+    monkeypatch.setenv("RENEWGATE_POLICY_PATH", "policy/v1.1.0.json")
+    monkeypatch.setenv("RENEWGATE_API_URL", "http://127.0.0.1:9")
+    at = AppTest.from_file(DASHBOARD, default_timeout=60)
+    at.run()
+    assert not at.exception
+    at.button(key="run_backtest").click().run()
+    assert not at.exception
+    report = at.session_state["backtest_report"]
+    # Enabling EUR in v1.1.0 moves the 3 EUR sample tickets from ESCALATE to AUTO_APPROVE
+    assert (report["auto_approve_count"], report["auto_deny_count"], report["escalate_count"]) == (48, 30, 22)
+
+
+def test_dashboard_never_prefills_api_key_or_lets_browser_change_gateway(monkeypatch):
+    monkeypatch.setenv("RENEWGATE_DASHBOARD_OFFLINE", "true")
+    monkeypatch.setenv("RENEWGATE_API_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("RENEWGATE_API_KEY", "master_key_that_must_not_leak")
+    at = AppTest.from_file(DASHBOARD, default_timeout=60)
+    at.run()
+    assert not at.exception
+    labels = {w.label: w.value for w in at.sidebar.text_input}
+    assert labels["Your X-API-Key"] == ""
+    assert not any("gateway url" in label.lower() for label in labels)
+    assert at.session_state["api_url"] == "http://127.0.0.1:9"

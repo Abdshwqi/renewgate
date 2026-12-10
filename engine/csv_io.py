@@ -29,10 +29,10 @@ REQUIRED_COLUMNS: tuple[str, ...] = (
     "has_open_dispute",
     "historical_decision",
 )
-OPTIONAL_COLUMNS: tuple[str, ...] = ("currency", "historical_reviewer_notes")
+OPTIONAL_COLUMNS: tuple[str, ...] = ("currency", "historical_reviewer_notes", "plan_tier")
 ALL_COLUMNS: tuple[str, ...] = REQUIRED_COLUMNS + OPTIONAL_COLUMNS
-# Empty cell -> None (missing signal), never 0.
-NULLABLE_COLUMNS: frozenset[str] = frozenset({"post_renewal_usage_events", "usage_synced_at"})
+# Empty cell -> None (missing signal / unset optional tier), never 0 or "".
+NULLABLE_COLUMNS: frozenset[str] = frozenset({"post_renewal_usage_events", "usage_synced_at", "plan_tier"})
 
 
 class CSVValidationError(ValueError):

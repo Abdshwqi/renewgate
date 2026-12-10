@@ -82,16 +82,18 @@ def _timestamp_anomaly(r: EngineInput, p: PolicyConfig) -> str | None:
 
 
 def _currency_mismatch(r: EngineInput, p: PolicyConfig) -> str | None:
-    if r.currency.lower() != "usd":
-        return f"Currency '{r.currency}' is not 'usd'; only USD renewals are auto-decided."
+    if not p.is_currency_allowed(r.currency):
+        allowed = ", ".join(f"'{c}'" for c in p.allowed_currencies)
+        return f"Currency '{r.currency}' is not in allowed currencies ({allowed}); manual review required."
     return None
 
 
 def _renewal_window(r: EngineInput, p: PolicyConfig) -> str | None:
+    window_hours = p.effective_renewal_window_hours(r.plan_tier)
     delta = r.requested_at - r.renewal_paid_at
-    if delta > timedelta(hours=p.renewal_window_hours):
+    if delta > timedelta(hours=window_hours):
         hours = delta.total_seconds() / 3600
-        return f"Refund requested {hours:.2f}h after renewal; window is {p.renewal_window_hours}h."
+        return f"Refund requested {hours:.2f}h after renewal; window is {window_hours}h."
     return None
 
 
@@ -126,26 +128,23 @@ def _stale_or_missing_usage(r: EngineInput, p: PolicyConfig) -> str | None:
 
 
 def _repeat_refund_limit(r: EngineInput, p: PolicyConfig) -> str | None:
-    if r.prior_refunds_last_12m > p.max_prior_refunds_12m:
-        return (
-            f"{r.prior_refunds_last_12m} refunds in the last 12 months exceeds the limit of "
-            f"{p.max_prior_refunds_12m}."
-        )
+    limit = p.effective_max_prior_refunds_12m(r.plan_tier)
+    if r.prior_refunds_last_12m > limit:
+        return f"{r.prior_refunds_last_12m} refunds in the last 12 months exceeds the limit of {limit}."
     return None
 
 
 def _amount_limit(r: EngineInput, p: PolicyConfig) -> str | None:
-    if r.amount_cents > p.max_auto_refund_cents:
-        return f"Amount {r.amount_cents} cents exceeds auto-refund limit of {p.max_auto_refund_cents} cents."
+    limit = p.effective_max_auto_refund_cents(r.currency, r.plan_tier)
+    if r.amount_cents > limit:
+        return f"Amount {r.amount_cents} cents ({r.currency.lower()}) exceeds auto-refund limit of {limit} cents."
     return None
 
 
 def _post_renewal_usage(r: EngineInput, p: PolicyConfig) -> str | None:
-    if r.post_renewal_usage_events is not None and r.post_renewal_usage_events > p.post_renewal_usage_limit:
-        return (
-            f"{r.post_renewal_usage_events} post-renewal usage events exceeds the limit of "
-            f"{p.post_renewal_usage_limit}."
-        )
+    limit = p.effective_post_renewal_usage_limit(r.plan_tier)
+    if r.post_renewal_usage_events is not None and r.post_renewal_usage_events > limit:
+        return f"{r.post_renewal_usage_events} post-renewal usage events exceeds the limit of {limit}."
     return None
 
 

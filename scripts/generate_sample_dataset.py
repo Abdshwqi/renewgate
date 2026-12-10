@@ -303,7 +303,7 @@ ALL_COLUMNS_ORDERED = (
     "historical_decision",
     "historical_reviewer_notes",
 )
-assert set(ALL_COLUMNS_ORDERED) == set(ALL_COLUMNS)
+assert set(ALL_COLUMNS_ORDERED) <= set(ALL_COLUMNS)
 
 
 def verify(csv_text: str, policy_path: Path = DEFAULT_POLICY_PATH) -> None:

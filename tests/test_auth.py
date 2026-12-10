@@ -83,12 +83,65 @@ def test_unauthenticated_request_writes_nothing(auth_client):
     assert auth_client.app.state.ledger.row_count() == 0
 
 
-def test_auth_disabled_by_default(monkeypatch, db_path):
+def test_auth_required_by_default(monkeypatch, db_path):
     monkeypatch.delenv("RENEWGATE_REQUIRE_AUTH", raising=False)
+    monkeypatch.delenv("RENEWGATE_API_KEY", raising=False)
+    monkeypatch.setenv("RENEWGATE_DB_PATH", str(db_path))
+    # Secure default: with no explicit opt-out and no key, the gateway refuses to start.
+    with pytest.raises(ConfigurationError):
+        create_app()
+    monkeypatch.setenv("RENEWGATE_API_KEY", "default-on-key")
+    with TestClient(create_app()) as client:
+        assert client.get("/v1/metrics").status_code == 401
+        assert client.get("/v1/metrics", headers={"X-API-Key": "default-on-key"}).status_code == 200
+
+
+def test_explicit_local_dev_opt_out_still_works(monkeypatch, db_path):
+    monkeypatch.setenv("RENEWGATE_REQUIRE_AUTH", "false")
     monkeypatch.delenv("RENEWGATE_API_KEY", raising=False)
     monkeypatch.setenv("RENEWGATE_DB_PATH", str(db_path))
     with TestClient(create_app()) as client:
         assert client.get("/v1/metrics").status_code == 200
+
+
+def test_live_mode_without_auth_refuses_to_start(db_path):
+    settings = Settings(
+        require_auth=False,
+        api_key=None,
+        policy_path=DEFAULT_POLICY_PATH,
+        db_path=db_path,
+        execution_mode="live",
+        stripe_api_key="sk_test_x",
+    )
+    with pytest.raises(ConfigurationError, match="REQUIRE_AUTH"):
+        create_app(settings)
+
+
+@pytest.mark.parametrize("placeholder", ["rg_live_replace_with_32_byte_secret", "change_me_in_production"])
+def test_placeholder_master_key_is_rejected(db_path, placeholder):
+    with pytest.raises(ConfigurationError, match="placeholder"):
+        create_app(_settings(db_path, True, placeholder))
+
+
+def test_live_tenants_cannot_exist_on_an_unauthenticated_gateway(db_path):
+    # Auth off: creating a live tenant is refused.
+    with TestClient(create_app(_settings(db_path, False, None))) as client:
+        r = client.post(
+            "/v1/admin/tenants",
+            json={"tenant_id": "acme", "display_name": "Acme", "execution_mode": "live", "stripe_api_key": "sk_test_x"},
+        )
+        assert r.status_code == 400
+
+    # A live tenant created while auth was on blocks a later unauthenticated restart.
+    with TestClient(create_app(_settings(db_path, True, "s3cret-key"))) as client:
+        r = client.post(
+            "/v1/admin/tenants",
+            headers={"X-API-Key": "s3cret-key"},
+            json={"tenant_id": "acme", "display_name": "Acme", "execution_mode": "live", "stripe_api_key": "sk_test_x"},
+        )
+        assert r.status_code == 201, r.text
+    with pytest.raises(ConfigurationError, match="acme"):
+        create_app(_settings(db_path, False, None))
 
 
 def test_healthz_is_public(auth_client):

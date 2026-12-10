@@ -6,3 +6,6 @@ renewgate.db
 renewgate.db-wal
 renewgate.db-shm
 *.db-journal
+.env
+.env.*
+!.env.example

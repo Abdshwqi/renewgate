@@ -1,0 +1,290 @@
+"""PostgreSQL ledger backend, SQL locking contract, and database URL configuration."""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.config import ConfigurationError, Settings
+from engine.canonical import canonical_json
+from engine.evaluator import evaluate, to_engine_input
+from engine.models import ReconciliationRequest
+from engine.paths import DEFAULT_POLICY_PATH
+from ledger import Ledger, LedgerIntegrityError, PostgresLedger, open_ledger
+from ledger.store import SCHEMA as SQLITE_SCHEMA
+from tests.conftest import make_request
+
+
+class _PgEmulatedCursor:
+    """DB-API 2.0 cursor translating PostgresLedger SQL dialect onto SQLite for contract testing."""
+
+    def __init__(self, conn: sqlite3.Connection, recorded_sql: list[str], head_lock: threading.Lock):
+        self._conn = conn
+        self._rows: list[dict[str, Any]] = []
+        self._recorded = recorded_sql
+        self._head_lock = head_lock
+        self._holds_head_lock = False
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        normalized = " ".join(sql.strip().split())
+        self._recorded.append(normalized)
+
+        # Ignore Postgres-only DDL / session isolation commands; initialize SQLite equivalent once.
+        if normalized.startswith(("CREATE TABLE", "CREATE INDEX", "CREATE OR REPLACE FUNCTION", "DO $$")):
+            if normalized.startswith("CREATE TABLE IF NOT EXISTS audit_ledger"):
+                for stmt in _split_sqlite(SQLITE_SCHEMA):
+                    self._conn.execute(stmt)
+            self._rows = []
+            return
+        if normalized.startswith("SET TRANSACTION ISOLATION LEVEL"):
+            self._conn.execute("BEGIN")
+            self._rows = []
+            return
+
+        if normalized.endswith("FOR UPDATE"):
+            if not self._holds_head_lock:
+                self._head_lock.acquire()
+                self._holds_head_lock = True
+                self._conn.execute("BEGIN IMMEDIATE")
+            normalized = normalized[: -len(" FOR UPDATE")]
+
+        if "ON CONFLICT (id) DO NOTHING" in normalized:
+            normalized = normalized.replace("INSERT INTO ledger_head", "INSERT OR IGNORE INTO ledger_head")
+            normalized = normalized.replace(" ON CONFLICT (id) DO NOTHING", "")
+
+        has_returning = normalized.endswith("RETURNING id")
+        if has_returning:
+            normalized = normalized[: -len(" RETURNING id")]
+            if not self._holds_head_lock and not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+
+        sqlite_sql = re.sub(r"%s", "?", normalized)
+        if not self._conn.in_transaction and sqlite_sql.upper().startswith(("INSERT", "UPDATE", "DELETE")):
+            self._conn.execute("BEGIN IMMEDIATE")
+        cur = self._conn.execute(sqlite_sql, params)
+        if has_returning:
+            self._rows = [{"id": int(cur.lastrowid)}]
+        elif cur.description is not None:
+            self._rows = [dict(r) for r in cur.fetchall()]
+        else:
+            self._rows = []
+
+    def fetchone(self) -> dict[str, Any] | None:
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+    def release_lock(self) -> None:
+        if self._holds_head_lock:
+            self._holds_head_lock = False
+            self._head_lock.release()
+
+    def close(self) -> None:
+        self.release_lock()
+
+
+class _PgEmulatedConn:
+    def __init__(self, db_file: Path, recorded_sql: list[str], head_lock: threading.Lock):
+        self._conn = sqlite3.connect(db_file, timeout=30.0, isolation_level=None, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._recorded = recorded_sql
+        self._head_lock = head_lock
+        self._cursors: list[_PgEmulatedCursor] = []
+
+    def cursor(self) -> _PgEmulatedCursor:
+        cur = _PgEmulatedCursor(self._conn, self._recorded, self._head_lock)
+        self._cursors.append(cur)
+        return cur
+
+    def commit(self) -> None:
+        if self._conn.in_transaction:
+            self._conn.execute("COMMIT")
+        for c in self._cursors:
+            c.release_lock()
+
+    def rollback(self) -> None:
+        if self._conn.in_transaction:
+            self._conn.execute("ROLLBACK")
+        for c in self._cursors:
+            c.release_lock()
+
+    def close(self) -> None:
+        for c in self._cursors:
+            c.release_lock()
+        self._conn.close()
+
+
+def _split_sqlite(script: str) -> list[str]:
+    out: list[str] = []
+    buf = ""
+    for line in script.strip().splitlines():
+        buf += line + "\n"
+        if sqlite3.complete_statement(buf):
+            out.append(buf.strip())
+            buf = ""
+    return out
+
+
+@pytest.fixture
+def pg_harness(tmp_path: Path):
+    backing = tmp_path / "pg_emulated.sqlite"
+    recorded_sql: list[str] = []
+    head_lock = threading.Lock()
+
+    def connect_fn(_url: str) -> _PgEmulatedConn:
+        return _PgEmulatedConn(backing, recorded_sql, head_lock)
+
+    ledger = PostgresLedger("postgresql://renewgate:secret@localhost:5432/renewgate", connect_fn=connect_fn)
+    return ledger, backing, recorded_sql, connect_fn
+
+
+def test_postgres_ledger_acquires_for_update_lock_before_idempotency_check(pg_harness, policy):
+    pg_ledger, _backing, recorded_sql, _connect_fn = pg_harness
+    recorded_sql.clear()
+
+    ei = to_engine_input(make_request(ticket_id="tkt_pg_1"))
+    verdict = evaluate(ei, policy)
+    stored, created = pg_ledger.record_decision(ei, verdict)
+    assert created is True
+    assert stored == verdict
+
+    lock_idx = next(i for i, s in enumerate(recorded_sql) if "FROM ledger_head WHERE tenant_id = %s FOR UPDATE" in s)
+    idem_idx = next(
+        i for i, s in enumerate(recorded_sql) if "FROM audit_ledger WHERE tenant_id = %s AND decision_id = %s" in s
+    )
+    assert lock_idx < idem_idx, "FOR UPDATE on ledger_head must precede idempotency SELECT"
+
+    # Idempotent replay writes no second row
+    replayed, created2 = pg_ledger.record_decision(ei, verdict)
+    assert created2 is False
+    assert replayed == verdict
+    assert pg_ledger.row_count() == 1
+    assert pg_ledger.get_verdict(verdict.decision_id) == verdict
+    assert pg_ledger.verify_hash_chain().valid
+
+
+def test_postgres_ledger_reconciliations_metrics_and_listing(pg_harness, policy):
+    pg_ledger, _backing, _recorded_sql, _connect_fn = pg_harness
+
+    ei_ok = to_engine_input(make_request(ticket_id="tkt_pg_ok"))
+    v_ok, _ = pg_ledger.record_decision(ei_ok, evaluate(ei_ok, policy))
+
+    ei_esc = to_engine_input(make_request(ticket_id="tkt_pg_esc", post_renewal_usage_events=None))
+    v_esc, _ = pg_ledger.record_decision(ei_esc, evaluate(ei_esc, policy))
+
+    rec1 = pg_ledger.add_reconciliation(
+        v_ok.decision_id,
+        ReconciliationRequest(stripe_refund_id="re_pg_1", actual_stripe_status="succeeded"),
+    )
+    assert rec1.stripe_refund_id == "re_pg_1"
+
+    pg_ledger.add_reconciliation(
+        v_esc.decision_id,
+        ReconciliationRequest(reviewer_id="lead_1", override_verdict="APPROVED", override_reason="verified logs"),
+    )
+    assert len(pg_ledger.list_reconciliations(v_ok.decision_id)) == 1
+    assert len(pg_ledger.list_reconciliations()) == 2
+
+    escalated_list = pg_ledger.list_decisions(verdict="ESCALATE_TO_HUMAN")
+    assert [d["ticket_id"] for d in escalated_list] == ["tkt_pg_esc"]
+
+    m = pg_ledger.metrics(avg_review_minutes=6.0)
+    assert m["total_decisions"] == 2
+    assert m["automation_rate_pct"] == 50.0
+    assert m["total_review_hours_saved"] == pytest.approx(0.1)
+    assert m["reconciled_override_count"] == 1
+    assert m["escalation_breakdown_by_reason"] == {"STALE_OR_MISSING_USAGE": 1}
+
+
+def test_postgres_ledger_tamper_detection_and_fail_closed_append(pg_harness, policy):
+    pg_ledger, backing, _recorded_sql, _connect_fn = pg_harness
+    for i in range(4):
+        ei = to_engine_input(make_request(ticket_id=f"tkt_pg_t_{i}", amount_cents=1500 + i))
+        pg_ledger.record_decision(ei, evaluate(ei, policy))
+
+    assert pg_ledger.verify_hash_chain().valid
+
+    # Simulate privileged DB attacker dropping triggers and deleting the tail row
+    raw = sqlite3.connect(backing, isolation_level=None)
+    raw.execute("DROP TRIGGER IF EXISTS audit_ledger_no_delete")
+    raw.execute("DELETE FROM audit_ledger WHERE id = 4")
+    raw.close()
+
+    verification = pg_ledger.verify_hash_chain()
+    assert not verification.valid
+    assert any("ledger_head" in e for e in verification.errors)
+
+    ei_next = to_engine_input(make_request(ticket_id="tkt_pg_blocked"))
+    with pytest.raises(LedgerIntegrityError):
+        pg_ledger.record_decision(ei_next, evaluate(ei_next, policy))
+
+
+def test_postgres_ledger_multi_worker_concurrency(pg_harness, policy):
+    _pg1, _backing, _recorded_sql, connect_fn = pg_harness
+    w1 = PostgresLedger("postgresql://renewgate:secret@localhost:5432/renewgate", connect_fn=connect_fn)
+    w2 = PostgresLedger("postgresql://renewgate:secret@localhost:5432/renewgate", connect_fn=connect_fn)
+
+    def write(idx: int):
+        ticket = f"tkt_mw_{idx % 20:03d}"  # 30 tasks for 20 distinct tickets => contention + idempotent replays
+        ei = to_engine_input(make_request(ticket_id=ticket))
+        target = w1 if idx % 2 == 0 else w2
+        return target.record_decision(ei, evaluate(ei, policy))
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        list(pool.map(write, range(30)))
+
+    assert w1.row_count() == 20
+    check = w2.verify_hash_chain()
+    assert check.valid, check.errors
+    assert check.rows_checked == 20
+
+
+def test_open_ledger_and_settings_validation(tmp_path: Path):
+    sqlite_file = tmp_path / "via_url.db"
+    l_default = open_ledger(tmp_path / "default.db", None)
+    assert isinstance(l_default, Ledger)
+
+    l_url = open_ledger(tmp_path / "ignored.db", f"sqlite:///{sqlite_file}")
+    assert isinstance(l_url, Ledger)
+    assert l_url.db_path == sqlite_file.resolve()
+
+    with pytest.raises(ValueError):
+        open_ledger(tmp_path / "x.db", "mysql://localhost/db")
+    with pytest.raises(ValueError):
+        open_ledger(tmp_path / "x.db", "sqlite:///   ")
+    with pytest.raises(ValueError):
+        PostgresLedger("sqlite:///not_pg.db")
+
+    # Settings validation (fail-closed)
+    with pytest.raises(ConfigurationError):
+        Settings(False, None, DEFAULT_POLICY_PATH, tmp_path / "a.db", database_url="mysql://bad/db").validate()
+    with pytest.raises(ConfigurationError):
+        Settings(False, None, DEFAULT_POLICY_PATH, tmp_path / "a.db", execution_mode="yolo").validate()
+    with pytest.raises(ConfigurationError):
+        Settings(
+            False, None, DEFAULT_POLICY_PATH, tmp_path / "a.db", execution_mode="live", stripe_api_key=None
+        ).validate()
+
+    s_pg = Settings(
+        False, None, DEFAULT_POLICY_PATH, tmp_path / "a.db", database_url="postgresql://u:p@db:5432/rg"
+    )
+    s_pg.validate()
+    assert s_pg.ledger_backend == "postgresql"
+
+
+@pytest.mark.skipif(not os.environ.get("RENEWGATE_TEST_POSTGRES_URL"), reason="live Postgres URL not configured")
+def test_live_postgres_instance(policy):
+    live_pg = PostgresLedger(os.environ["RENEWGATE_TEST_POSTGRES_URL"])
+    ei = to_engine_input(make_request(ticket_id="tkt_live_pg_smoke"))
+    v, _ = live_pg.record_decision(ei, evaluate(ei, policy))
+    assert live_pg.get_verdict(v.decision_id) == v
+    assert live_pg.verify_hash_chain().valid
