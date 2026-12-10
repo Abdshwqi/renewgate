@@ -549,3 +549,90 @@ def test_stripe_rejects_a_charge_from_another_customer(tmp_path: Path):
         assert r.status_code == 502
         assert "does not match invoice customer" in r.json()["detail"]
         assert server.executed_refunds == []
+
+
+def test_seed_stripe_test_invoice_emits_subscription_cycle_renewal_invoice():
+    from scripts.seed_stripe_test_invoice import seed_paid_renewal_invoice
+
+    calls: list[tuple[str, str]] = []
+    poll_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_count
+        path = request.url.path
+        calls.append((request.method, path))
+        if request.method == "POST" and path == "/v1/test_helpers/test_clocks":
+            return httpx.Response(200, json={"id": "clock_test_1", "status": "ready"})
+        if request.method == "POST" and path == "/v1/customers":
+            return httpx.Response(200, json={"id": "cus_seeded_1"})
+        if request.method == "POST" and path == "/v1/payment_methods/pm_card_visa/attach":
+            return httpx.Response(200, json={"id": "pm_visa_1"})
+        if request.method == "POST" and path == "/v1/customers/cus_seeded_1":
+            return httpx.Response(200, json={"id": "cus_seeded_1"})
+        if request.method == "POST" and path == "/v1/products":
+            return httpx.Response(200, json={"id": "prod_seeded_1"})
+        if request.method == "POST" and path == "/v1/prices":
+            return httpx.Response(200, json={"id": "price_seeded_1"})
+        if request.method == "POST" and path == "/v1/subscriptions":
+            return httpx.Response(200, json={"id": "sub_seeded_1"})
+        if request.method == "POST" and path == "/v1/test_helpers/test_clocks/clock_test_1/advance":
+            return httpx.Response(200, json={"id": "clock_test_1", "status": "advancing"})
+        if request.method == "GET" and path == "/v1/test_helpers/test_clocks/clock_test_1":
+            poll_count += 1
+            st = "advancing" if poll_count == 1 else "ready"
+            return httpx.Response(200, json={"id": "clock_test_1", "status": st})
+        if request.method == "GET" and path == "/v1/invoices":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "in_cycle_renewal_1",
+                            "billing_reason": "subscription_cycle",
+                            "status": "draft",
+                            "charge": None,
+                        },
+                        {
+                            "id": "in_initial_1",
+                            "billing_reason": "subscription_create",
+                            "status": "paid",
+                            "charge": "ch_initial_1",
+                        },
+                    ]
+                },
+            )
+        if request.method == "POST" and path == "/v1/invoices/in_cycle_renewal_1/finalize":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "in_cycle_renewal_1",
+                    "billing_reason": "subscription_cycle",
+                    "status": "open",
+                    "charge": None,
+                },
+            )
+        if request.method == "POST" and path == "/v1/invoices/in_cycle_renewal_1/pay":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "in_cycle_renewal_1",
+                    "billing_reason": "subscription_cycle",
+                    "status": "paid",
+                    "charge": "ch_cycle_renewal_1",
+                },
+            )
+        return httpx.Response(404, json={"error": {"message": f"unexpected {request.method} {path}"}})
+
+    with httpx.Client(base_url="https://api.stripe.com", transport=httpx.MockTransport(handler)) as client:
+        seeded = seed_paid_renewal_invoice(
+            client,
+            now=datetime(2026, 12, 10, 18, 0, tzinfo=timezone.utc),
+            poll_interval_seconds=0,
+        )
+
+    assert seeded["stripe_invoice_id"] == "in_cycle_renewal_1"
+    assert seeded["stripe_charge_id"] == "ch_cycle_renewal_1"
+    assert seeded["billing_reason"] == "subscription_cycle"
+    assert seeded["status"] == "paid"
+    assert poll_count == 2
+

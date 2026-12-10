@@ -476,6 +476,7 @@ with tab_live:
                         {
                             "ticket_id": q["ticket_id"],
                             "decision_id": q["decision_id"],
+                            "facts_source": q.get("facts_source") or "—",
                             "created_at": q["created_at"],
                             "escalation_reasons": "; ".join(
                                 r["rule_code"]
@@ -527,18 +528,23 @@ with tab_live:
         try:
             metrics = api_call("GET", "/v1/metrics", params={"avg_review_minutes": avg_review_minutes})
             verify = api_call("GET", "/v1/ledger/verify")
-            m1, m2, m3, m4 = st.columns(4)
+            m1, m2, m3, m4, m5 = st.columns(5)
             m1.metric("Total decisions", metrics["total_decisions"])
-            m2.metric("Automation rate", f"{metrics['automation_rate_pct']:.1f}%")
-            m3.metric("Review hours saved", f"{metrics['total_review_hours_saved']:.2f} h")
-            m4.metric("Reviewer overrides", metrics["reconciled_override_count"])
+            m2.metric("Advisory excluded", metrics.get("advisory_decisions_excluded", 0))
+            m3.metric("Automation rate", f"{metrics['automation_rate_pct']:.1f}%")
+            m4.metric("Review hours saved", f"{metrics['total_review_hours_saved']:.2f} h")
+            m5.metric("Reviewer overrides", metrics["reconciled_override_count"])
             if metrics["escalation_breakdown_by_reason"]:
                 st.bar_chart(
                     pd.Series(metrics["escalation_breakdown_by_reason"], name="escalations"),
                     alt="Count of escalated refund decisions broken down by triggered rule reason",
                 )
             if verify["valid"]:
-                st.success(f"Audit ledger hash chain verified ({verify['rows_checked']} rows).")
+                rec_checked = verify.get("reconciliations_checked", 0)
+                st.success(
+                    f"Audit ledger hash chains verified ({verify['rows_checked']} decisions, "
+                    f"{rec_checked} reconciliations)."
+                )
             else:
                 st.error("Audit ledger hash chain FAILED verification")
                 st.json(verify["errors"])
