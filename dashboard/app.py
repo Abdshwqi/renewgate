@@ -576,6 +576,8 @@ with tab_stripe:
                 s_invoice = st.text_input("Stripe invoice ID (optional if charge ID set)", value="in_1Example")
                 s_charge = st.text_input("Stripe charge ID (optional if invoice ID set)", value="")
             with sc2:
+                s_req_cus = st.text_input("Requester's Stripe customer ID", value="")
+                s_req_email = st.text_input("Requester's email", value="")
                 st.caption(
                     "Usage and plan tier cannot be entered here: an executable decision only uses "
                     "facts RenewGate fetched itself. A customer with no synced usage escalates to a human."
@@ -619,6 +621,9 @@ with tab_stripe:
                 "ticket_id": s_ticket.strip(),
                 "stripe_invoice_id": s_invoice.strip() or None,
                 "stripe_charge_id": s_charge.strip() or None,
+                # Who opened the ticket; without a match the decision goes to a human.
+                "requester_customer_id": s_req_cus.strip() or None,
+                "requester_email": s_req_email.strip() or None,
             }
             try:
                 stripe_resp = api_call("POST", "/v1/evaluate/stripe", json=stripe_req)
@@ -729,6 +734,59 @@ with tab_admin:
                         st.success(f"Provisioned tenant '{created_tenant['tenant_id']}' ({created_tenant['execution_mode']}).")
                     except (ApiError, httpx.HTTPError) as exc:
                         st.error(f"Tenant provisioning failed: {exc}")
+
+                with st.expander("Graduate tenant mode & rotate secrets (PATCH /v1/admin/tenants/{id})"):
+                    with st.form("update_tenant_form"):
+                        upd_tid = st.text_input(
+                            "Tenant ID to update",
+                            value=st.session_state.get("tenant_id", "default"),
+                        )
+                        upd_mode = st.segmented_control(
+                            "Updated execution mode",
+                            ["decision_only", "shadow", "live"],
+                            default="shadow",
+                            required=True,
+                        )
+                        upd_sk = st.text_input(
+                            "Rotate Stripe API key (leave blank to keep current)",
+                            value="",
+                            type="password",
+                        )
+                        upd_wh = st.text_input(
+                            "Rotate Stripe webhook secret (leave blank to keep current)",
+                            value="",
+                            type="password",
+                        )
+                        upd_esc = st.text_input(
+                            "Escalation Slack / HTTPS webhook URL (leave blank to keep current)",
+                            value="",
+                            type="password",
+                        )
+                        submit_upd = st.form_submit_button(
+                            "Update tenant settings",
+                            icon=":material/upgrade:",
+                        )
+                    if submit_upd:
+                        patch_body: dict[str, Any] = {"execution_mode": upd_mode}
+                        if upd_sk.strip():
+                            patch_body["stripe_api_key"] = upd_sk.strip()
+                        if upd_wh.strip():
+                            patch_body["stripe_webhook_secret"] = upd_wh.strip()
+                        if upd_esc.strip():
+                            patch_body["escalation_webhook_url"] = upd_esc.strip()
+                        try:
+                            updated_tenant = api_call(
+                                "PATCH",
+                                f"/v1/admin/tenants/{upd_tid.strip()}",
+                                json=patch_body,
+                            )
+                            st.success(
+                                f"Updated tenant '{updated_tenant['tenant_id']}' → mode={updated_tenant['execution_mode']} "
+                                f"(Stripe key={updated_tenant['stripe_api_key_configured']}, "
+                                f"Escalation alert={updated_tenant['escalation_webhook_configured']})."
+                            )
+                        except (ApiError, httpx.HTTPError) as exc:
+                            st.error(f"Tenant update rejected: {exc}")
 
                 with st.form("issue_key_form"):
                     target_tid = st.text_input(

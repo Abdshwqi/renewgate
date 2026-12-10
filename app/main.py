@@ -12,10 +12,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Callable
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from app.config import ConfigurationError, Settings
+from app.landing import LANDING_PAGE_HTML
 from app.rate_limit import SlidingWindowRateLimiter
 from engine import evaluator
 from engine.backtest import BacktestReport, run_backtest
@@ -30,7 +31,9 @@ from engine.models import (
     EligibilityVerdict,
     EngineInput,
     ExecutionMode,
+    FactsSource,
     PolicyConfig,
+    REQUESTER_MATCHED,
     PolicyPublishRequest,
     PolicyVersionRecord,
     ReconciliationRecord,
@@ -39,6 +42,7 @@ from engine.models import (
     StripeEvaluationRequest,
     TenantConfig,
     TenantCreateRequest,
+    TenantUpdateRequest,
     UsageIngestRequest,
     UsageIngestResponse,
     validate_tenant_id,
@@ -49,6 +53,7 @@ from integrations.helpdesk import (
     HelpdeskEvaluateRequest,
     build_helpdesk_response,
 )
+from integrations.notifications import EscalationNotifier
 from integrations.stripe_gateway import (
     VALID_STRIPE_STATUSES,
     HttpStripeGateway,
@@ -111,7 +116,9 @@ class MetricsResponse(BaseModel):
 class StripeEvaluationResponse(BaseModel):
     verdict: EligibilityVerdict
     execution_mode: ExecutionMode
-    billing_context: StripeBillingContext
+    # Only returned when the requester matched the invoice's customer, so a caller cannot
+    # read someone else's billing details by naming their invoice.
+    billing_context: StripeBillingContext | None = None
     reconciliation: ReconciliationRecord | None = None
 
 
@@ -141,6 +148,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     stripe_gateway: StripeGateway | None = None,
+    escalation_notifier: EscalationNotifier | None = None,
     clock: Callable[[], datetime] | None = None,
     rate_clock: Callable[[], float] | None = None,
 ) -> FastAPI:
@@ -163,6 +171,7 @@ def create_app(
             stripe_api_key=settings.stripe_api_key,
             stripe_webhook_secret=settings.stripe_webhook_secret,
             seed_policy=seed_policy,
+            escalation_webhook_url=settings.escalation_webhook_url,
         )
     except SecretEncryptionError as exc:
         raise ConfigurationError(str(exc)) from exc
@@ -192,15 +201,20 @@ def create_app(
             api_base=settings.stripe_api_base,
         )
 
+    # Generic alert webhooks are signed per tenant with a secret derived from the audit key
+    # (GET /v1/admin/tenants/{tenant_id}/escalation-signing-secret); the key itself stays here.
+    notifier = escalation_notifier or EscalationNotifier(signing_master_key=settings.audit_signing_key)
+
     app = FastAPI(
         title="RenewGate",
-        version="0.4.0",
+        version="1.0.0",
         description="Multi-tenant deterministic renewal refund eligibility, Stripe execution & AI guardrail engine.",
     )
     app.state.settings = settings
     app.state.policy = seed_policy
     app.state.ledger = ledger
     app.state.stripe_gateway = default_gateway
+    app.state.escalation_notifier = notifier
     app.state.rate_limiter = rate_limiter
     app.state.tenant_rate_limiter = tenant_rate_limiter
 
@@ -387,6 +401,8 @@ def create_app(
         stripe_charge_id: str | None,
         claimed_requested_at: datetime | None,
         claimed_plan_tier: str | None,
+        requester_customer_id: str | None,
+        requester_email: str | None,
     ) -> tuple[EngineInput, StripeBillingContext]:
         """Assemble a strict EngineInput whose every fact comes from a server-side source."""
         requested_at, delayed, server_now = effective_requested_at(claimed_requested_at)
@@ -401,12 +417,22 @@ def create_app(
         except StripeGatewayError as exc:
             raise HTTPException(status_code=502, detail=f"Stripe context fetch failed: {exc}") from exc
 
+        requester_match = evaluator.match_requester(
+            requester_customer_id=requester_customer_id,
+            requester_email=requester_email,
+            invoice_customer_id=billing.customer_id,
+            invoice_customer_email=billing.customer_email,
+        )
         if claimed_plan_tier is not None and claimed_plan_tier != billing.detected_plan_tier:
+            # Only the invoice's own customer learns which tier Stripe reports.
+            reported = (
+                f" ('{billing.detected_plan_tier or 'unknown'}')" if requester_match in REQUESTER_MATCHED else ""
+            )
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"plan_tier '{claimed_plan_tier}' does not match the tier Stripe reports "
-                    f"('{billing.detected_plan_tier or 'unknown'}'); the plan tier is taken from Stripe only"
+                    f"plan_tier '{claimed_plan_tier}' does not match the tier Stripe reports{reported}; "
+                    "the plan tier is taken from Stripe only"
                 ),
             )
 
@@ -426,7 +452,10 @@ def create_app(
         )
         resolved = resolve_stored_usage(request, tenant_id)
         engine_input = evaluator.to_engine_input(
-            resolved, unverified_delayed_request=delayed, billing_reason=billing.billing_reason
+            resolved,
+            unverified_delayed_request=delayed,
+            billing_reason=billing.billing_reason,
+            requester_match=requester_match,
         )
         return engine_input, billing
 
@@ -502,9 +531,39 @@ def create_app(
             recorded_by=execution_actor,
         )
 
+    def maybe_notify_escalation(
+        engine_input: EngineInput,
+        stored: EligibilityVerdict,
+        *,
+        created: bool,
+        tenant_id: str,
+        runtime: dict[str, Any],
+        facts_source: FactsSource,
+    ) -> None:
+        # Only Stripe-verified decisions page a human: advisory decisions on caller-supplied
+        # facts are never executed, and alerting on them would let any evaluator key (or AI
+        # agent) post invented tickets into the support channel.
+        if not created or stored.verdict != "ESCALATE_TO_HUMAN" or facts_source != "stripe_verified":
+            return
+        webhook_url = runtime.get("escalation_webhook_url")
+        if not webhook_url:
+            return
+        # Delivered in the background: the evaluation never waits for the endpoint.
+        app.state.escalation_notifier.submit_escalation(
+            webhook_url=webhook_url,
+            tenant_id=tenant_id,
+            engine_input=engine_input,
+            verdict=stored,
+            facts_source=facts_source,
+        )
+
     # ------------------------------------------------------------------ #
-    # Public healthcheck
+    # Public commercial landing page (ROI calculator) & healthcheck
     # ------------------------------------------------------------------ #
+    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+    def landing_page() -> HTMLResponse:
+        return HTMLResponse(content=LANDING_PAGE_HTML)
+
     @app.get("/healthz")
     def healthz() -> dict:
         active_default = ledger.get_active_policy(tenant_id="default") or seed_policy
@@ -548,6 +607,64 @@ def create_app(
         if not principal.is_master:
             return [ledger.get_tenant(principal.tenant_id)]
         return ledger.list_tenants()
+
+    @app.patch("/v1/admin/tenants/{tenant_id}", response_model=TenantConfig)
+    def update_tenant_endpoint(
+        tenant_id: str,
+        request: TenantUpdateRequest,
+        principal: AuthenticatedPrincipal = Depends(require_roles("admin")),
+    ) -> TenantConfig:
+        try:
+            tid = validate_tenant_id(tenant_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not principal.is_master and principal.tenant_id != tid:
+            raise HTTPException(status_code=403, detail="Cannot update another tenant")
+        if request.execution_mode == "live" and not settings.require_auth:
+            raise HTTPException(
+                status_code=400,
+                detail="execution_mode='live' tenants require RENEWGATE_REQUIRE_AUTH=true",
+            )
+        try:
+            updated = ledger.update_tenant(tid, request)
+        except TenantNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"unknown tenant_id: {tid}") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if tid == "default" and "stripe_api_key" in request.model_fields_set and injected_gateway is None:
+            app.state.stripe_gateway = (
+                HttpStripeGateway(request.stripe_api_key, api_base=settings.stripe_api_base)
+                if request.stripe_api_key
+                else None
+            )
+        return updated
+
+    @app.get("/v1/admin/tenants/{tenant_id}/escalation-signing-secret")
+    def escalation_signing_secret_endpoint(
+        tenant_id: str,
+        principal: AuthenticatedPrincipal = Depends(require_roles("admin")),
+    ) -> dict[str, str]:
+        """The secret this tenant's generic escalation webhook verifies signatures with."""
+        try:
+            tid = validate_tenant_id(tenant_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not principal.is_master and principal.tenant_id != tid:
+            raise HTTPException(status_code=403, detail="Cannot read another tenant's signing secret")
+        ensure_tenant_registered(tid)
+        secret = app.state.escalation_notifier.signing_secret_for(tid)
+        if not secret:
+            raise HTTPException(
+                status_code=503,
+                detail="Escalation webhooks are unsigned: set RENEWGATE_AUDIT_SIGNING_KEY",
+            )
+        return {
+            "tenant_id": tid,
+            "signing_secret": secret,
+            "signature_header": "X-RenewGate-Signature",
+            "signature_format": "hmac-sha256=<hex HMAC-SHA256 of the raw request body>",
+        }
 
     @app.post("/v1/admin/tenants/{tenant_id}/keys", response_model=ApiKeyIssued, status_code=201)
     def issue_tenant_key_endpoint(
@@ -670,17 +787,25 @@ def create_app(
         tenant's execution mode. Use /v1/evaluate/stripe for executable decisions.
         """
         tid = principal.tenant_id
-        ensure_tenant_registered(tid)
+        runtime = ensure_tenant_registered(tid)
         effective_policy = active_policy_for_tenant(tid)
         resolved_req = maybe_resolve_stored_usage(request, tid)
         engine_input = evaluator.to_engine_input(resolved_req)
         verdict = evaluator.evaluate(engine_input, effective_policy, caller_supplied_facts=True)
         try:
-            stored, _created = ledger.record_decision(
+            stored, created = ledger.record_decision(
                 engine_input, verdict, tenant_id=tid, facts_source="caller_supplied"
             )
         except LedgerIntegrityError as exc:
             raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
+        maybe_notify_escalation(
+            engine_input,
+            stored,
+            created=created,
+            tenant_id=tid,
+            runtime=runtime,
+            facts_source="caller_supplied",
+        )
         response.headers[DECISION_ONLY_HEADER] = "decision-only"
         return stored
 
@@ -700,22 +825,32 @@ def create_app(
             stripe_charge_id=request.stripe_charge_id,
             claimed_requested_at=request.requested_at,
             claimed_plan_tier=request.plan_tier,
+            requester_customer_id=request.requester_customer_id,
+            requester_email=request.requester_email,
         )
         verdict = evaluator.evaluate(engine_input, effective_policy)
         try:
-            stored, _created = ledger.record_decision(
+            stored, created = ledger.record_decision(
                 engine_input, verdict, tenant_id=tid, facts_source="stripe_verified"
             )
         except LedgerIntegrityError as exc:
             raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
 
+        maybe_notify_escalation(
+            engine_input,
+            stored,
+            created=created,
+            tenant_id=tid,
+            runtime=runtime,
+            facts_source="stripe_verified",
+        )
         reconciliation = apply_execution_mode(
             engine_input, stored, tenant_id=tid, runtime=runtime, requested_by=principal.actor_id
         )
         return StripeEvaluationResponse(
             verdict=stored,
             execution_mode=runtime["execution_mode"],
-            billing_context=billing,
+            billing_context=billing if engine_input.requester_match in REQUESTER_MATCHED else None,
             reconciliation=reconciliation,
         )
 
@@ -977,6 +1112,8 @@ def create_app(
                 stripe_charge_id=request.stripe_charge_id,
                 claimed_requested_at=request.requested_at,
                 claimed_plan_tier=request.plan_tier,
+                requester_customer_id=request.customer_id,
+                requester_email=request.requester_email,
             )
             facts_verified = True
         else:
@@ -1008,16 +1145,25 @@ def create_app(
             facts_verified = False
 
         verdict = evaluator.evaluate(engine_input, effective_policy, caller_supplied_facts=not facts_verified)
+        source: FactsSource = "stripe_verified" if facts_verified else "caller_supplied"
         try:
-            stored, _created = ledger.record_decision(
+            stored, created = ledger.record_decision(
                 engine_input,
                 verdict,
                 tenant_id=tid,
-                facts_source="stripe_verified" if facts_verified else "caller_supplied",
+                facts_source=source,
             )
         except LedgerIntegrityError as exc:
             raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
 
+        maybe_notify_escalation(
+            engine_input,
+            stored,
+            created=created,
+            tenant_id=tid,
+            runtime=runtime,
+            facts_source=source,
+        )
         reconciliation = (
             apply_execution_mode(
                 engine_input, stored, tenant_id=tid, runtime=runtime, requested_by=principal.actor_id

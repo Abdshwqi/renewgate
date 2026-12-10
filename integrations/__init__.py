@@ -5,6 +5,14 @@ from integrations.helpdesk import (
     HelpdeskEvaluateRequest,
     build_helpdesk_response,
 )
+from integrations.notifications import (
+    EscalationNotificationError,
+    EscalationNotifier,
+    build_generic_escalation_event,
+    build_slack_escalation_payload,
+    sign_webhook_body,
+    verify_escalation_webhook_signature,
+)
 from integrations.stripe_gateway import (
     HttpStripeGateway,
     StripeBillingContext,
@@ -16,6 +24,8 @@ from integrations.stripe_gateway import (
 )
 
 __all__ = [
+    "EscalationNotificationError",
+    "EscalationNotifier",
     "HelpdeskActionResponse",
     "HelpdeskEvaluateRequest",
     "HttpStripeGateway",
@@ -24,6 +34,10 @@ __all__ = [
     "StripeGatewayError",
     "StripeRefundResult",
     "StripeWebhookError",
+    "build_generic_escalation_event",
     "build_helpdesk_response",
+    "build_slack_escalation_payload",
+    "sign_webhook_body",
+    "verify_escalation_webhook_signature",
     "verify_stripe_webhook",
 ]

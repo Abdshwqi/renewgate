@@ -226,7 +226,8 @@ def main() -> int:
 
     print("Created paid Stripe Test renewal invoice successfully:")
     print(f"  test_clock_id     : {seeded['test_clock_id']}")
-    print(f"  customer_id       : {ctx.customer_id}")
+    print(f"  customer_id       : {ctx.customer_id}  (send as requester_customer_id)")
+    print(f"  customer_email    : {ctx.customer_email or '-'}")
     print(f"  subscription_id   : {seeded['subscription_id']}")
     print(f"  stripe_invoice_id : {ctx.stripe_invoice_id}")
     print(f"  stripe_charge_id  : {ctx.stripe_charge_id}")

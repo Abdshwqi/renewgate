@@ -11,8 +11,10 @@ UTC-normalized ``datetime`` objects and strict primitive types.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import ipaddress
 import re
 from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import (
     AwareDatetime,
@@ -40,6 +42,26 @@ ExecutionMode = Literal["decision_only", "shadow", "live"]
 # or supplied by the caller (advisory only, never executed).
 FactsSource = Literal["stripe_verified", "caller_supplied"]
 FACTS_SOURCES: tuple[str, ...] = ("stripe_verified", "caller_supplied")
+# Whether the person asking for the refund is the invoice's Stripe customer, as the server
+# found it: matched on customer id or email, a mismatch, or no requester identity given.
+RequesterMatch = Literal["customer_id", "email", "mismatch", "not_provided"]
+REQUESTER_MATCHED: tuple[str, ...] = ("customer_id", "email")
+MAX_EMAIL_LEN = 254
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def validate_requester_email(value: Any) -> str | None:
+    """Normalize an optional requester email (compared case-insensitively, never stored)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("requester_email must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_EMAIL_LEN or not _EMAIL_RE.match(cleaned):
+        raise ValueError("requester_email must be a valid email address")
+    return cleaned
 
 
 def validate_tenant_id(value: str) -> str:
@@ -166,11 +188,21 @@ class StripeEvaluationRequest(BaseModel):
     stripe_charge_id: str | None = Field(default=None, min_length=1)
     requested_at: AwareDatetime | None = None
     plan_tier: str | None = Field(default=None, min_length=1)
+    # Who opened the ticket, as the integration knows it (the helpdesk, or the host that
+    # launched the MCP server; never text an AI agent wrote). The refund is decided
+    # automatically only when this matches the invoice's Stripe customer.
+    requester_customer_id: str | None = Field(default=None, min_length=1, max_length=255)
+    requester_email: str | None = None
 
     @model_validator(mode="before")
     @classmethod
     def _no_caller_usage(cls, data: Any) -> Any:
         return reject_caller_usage_fields(data)
+
+    @field_validator("requester_email", mode="before")
+    @classmethod
+    def _check_requester_email(cls, value: Any) -> str | None:
+        return validate_requester_email(value)
 
     @field_validator("requested_at", mode="after")
     @classmethod
@@ -215,6 +247,9 @@ class EngineInput(BaseModel):
     # Stripe invoice billing_reason. Only the server sets it, on the Stripe-verified path;
     # None means it was not checked (caller-supplied, advisory facts).
     billing_reason: str | None = Field(default=None, min_length=1)
+    # Server-set on the Stripe-verified path: did the requester match the invoice's customer?
+    # Only the outcome is kept (no email reaches the ledger). None: not checked (advisory).
+    requester_match: RequesterMatch | None = None
 
     @model_validator(mode="after")
     def _require_utc(self) -> "EngineInput":
@@ -235,10 +270,12 @@ class EngineInput(BaseModel):
         *,
         unverified_delayed_request: bool = False,
         billing_reason: str | None = None,
+        requester_match: RequesterMatch | None = None,
     ) -> "EngineInput":
         data = request.model_dump(mode="python", include=set(ENGINE_INPUT_FIELDS))
         data["unverified_delayed_request"] = unverified_delayed_request
         data["billing_reason"] = billing_reason
+        data["requester_match"] = requester_match
         return cls.model_validate(data)
 
 
@@ -449,6 +486,40 @@ class AuthenticatedPrincipal(BaseModel):
     is_master: bool = False
 
 
+def validate_escalation_webhook_url(value: str | None) -> str | None:
+    """Validate an outbound escalation webhook URL (HTTPS only, blocks SSRF targets)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("escalation_webhook_url must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 2048:
+        raise ValueError("escalation_webhook_url exceeds 2048 characters")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("escalation_webhook_url must use https://")
+    if parsed.username or parsed.password:
+        raise ValueError("escalation_webhook_url must not embed Basic Auth userinfo")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("escalation_webhook_url is missing a hostname")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(
+        (".localhost", ".local", ".internal", ".home.arpa")
+    ):
+        raise ValueError("escalation_webhook_url must target a public HTTPS host")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host:
+            raise ValueError("escalation_webhook_url hostname must be a fully-qualified domain")
+    else:
+        if not ip.is_global:
+            raise ValueError("escalation_webhook_url IP literal must be globally routable")
+    return cleaned
+
+
 class TenantCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -457,6 +528,7 @@ class TenantCreateRequest(BaseModel):
     execution_mode: ExecutionMode = "shadow"
     stripe_api_key: str | None = Field(default=None, min_length=1)
     stripe_webhook_secret: str | None = Field(default=None, min_length=1)
+    escalation_webhook_url: str | None = None
     initial_policy: PolicyConfig | None = None
 
     @field_validator("tenant_id", mode="before")
@@ -464,10 +536,57 @@ class TenantCreateRequest(BaseModel):
     def _check_tid(cls, value: Any) -> str:
         return validate_tenant_id(value)
 
+    @field_validator("escalation_webhook_url", mode="before")
+    @classmethod
+    def _check_webhook_url(cls, value: Any) -> str | None:
+        return validate_escalation_webhook_url(value)
+
     @model_validator(mode="after")
     def _require_stripe_key_for_live(self) -> "TenantCreateRequest":
         if self.execution_mode == "live" and not self.stripe_api_key:
             raise ValueError("execution_mode='live' requires stripe_api_key")
+        return self
+
+
+class TenantUpdateRequest(BaseModel):
+    """Partial update for tenant lifecycle graduation, secret rotation, and webhook setup.
+
+    Omitting a field leaves it unchanged. Passing ``null`` or ``""`` on one of the secret
+    fields (``stripe_api_key``, ``stripe_webhook_secret``, ``escalation_webhook_url``)
+    explicitly clears that secret.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    execution_mode: ExecutionMode | None = None
+    stripe_api_key: str | None = None
+    stripe_webhook_secret: str | None = None
+    escalation_webhook_url: str | None = None
+
+    @field_validator("stripe_api_key", "stripe_webhook_secret", mode="before")
+    @classmethod
+    def _normalize_optional_secret(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("secret must be a string or null")
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("escalation_webhook_url", mode="before")
+    @classmethod
+    def _check_update_webhook_url(cls, value: Any) -> str | None:
+        return validate_escalation_webhook_url(value)
+
+    @model_validator(mode="after")
+    def _require_at_least_one_field(self) -> "TenantUpdateRequest":
+        if not self.model_fields_set:
+            raise ValueError("TenantUpdateRequest requires at least one field to update")
+        if "display_name" in self.model_fields_set and self.display_name is None:
+            raise ValueError("display_name cannot be set to null")
+        if "execution_mode" in self.model_fields_set and self.execution_mode is None:
+            raise ValueError("execution_mode cannot be set to null")
         return self
 
 
@@ -479,6 +598,7 @@ class TenantConfig(BaseModel):
     execution_mode: ExecutionMode
     stripe_api_key_configured: bool
     stripe_webhook_secret_configured: bool
+    escalation_webhook_configured: bool = False
     active_policy_version: str | None = None
     created_at: str
 

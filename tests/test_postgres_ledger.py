@@ -320,9 +320,61 @@ def test_open_ledger_and_settings_validation(tmp_path: Path):
     assert s_pg.ledger_backend == "postgresql"
 
 
+def test_postgres_ledger_update_tenant_and_escalation_webhook_rotation(tmp_path: Path):
+    from engine.models import TenantCreateRequest, TenantUpdateRequest
+    from ledger.crypto import SecretBox
+
+    backing = tmp_path / "pg_tenant_update.sqlite"
+    recorded_sql: list[str] = []
+    head_lock = threading.Lock()
+
+    def connect_fn(_url: str) -> _PgEmulatedConn:
+        return _PgEmulatedConn(backing, recorded_sql, head_lock)
+
+    pg = PostgresLedger(
+        "postgresql://renewgate:secret@localhost:5432/renewgate",
+        connect_fn=connect_fn,
+        secret_box=SecretBox.from_key_string("pg_key_1_aes_256_gcm_secret_0001"),
+    )
+    pg.create_tenant(
+        TenantCreateRequest(
+            tenant_id="pg_acme",
+            display_name="PG Acme",
+            execution_mode="decision_only",
+        )
+    )
+    with pytest.raises(ValueError, match="stripe_api_key"):
+        pg.update_tenant("pg_acme", TenantUpdateRequest(execution_mode="live"))
+
+    updated = pg.update_tenant(
+        "pg_acme",
+        TenantUpdateRequest(
+            execution_mode="live",
+            stripe_api_key="sk_test_pg_acme",
+            escalation_webhook_url="https://hooks.slack.com/services/T1/B2/pgsecret",
+        ),
+    )
+    assert updated.execution_mode == "live"
+    assert updated.stripe_api_key_configured is True
+    assert updated.escalation_webhook_configured is True
+    assert any("SELECT * FROM tenants WHERE tenant_id = %s FOR UPDATE" in s for s in recorded_sql)
+
+    # Rotate encryption key on PostgresLedger
+    pg_rotated = PostgresLedger(
+        "postgresql://renewgate:secret@localhost:5432/renewgate",
+        connect_fn=connect_fn,
+        secret_box=SecretBox.from_key_string(
+            "pg_key_2_aes_256_gcm_secret_0002,pg_key_1_aes_256_gcm_secret_0001"
+        ),
+    )
+    secrets = pg_rotated.get_tenant_runtime_secrets("pg_acme")
+    assert secrets["stripe_api_key"] == "sk_test_pg_acme"
+    assert secrets["escalation_webhook_url"] == "https://hooks.slack.com/services/T1/B2/pgsecret"
+
+
 @pytest.mark.skipif(not os.environ.get("RENEWGATE_TEST_POSTGRES_URL"), reason="live Postgres URL not configured")
 def test_live_postgres_instance(policy):
-    from engine.models import ApiKeyCreateRequest, TenantCreateRequest
+    from engine.models import ApiKeyCreateRequest, TenantCreateRequest, TenantUpdateRequest
     from ledger.crypto import SecretBox
 
     url = os.environ["RENEWGATE_TEST_POSTGRES_URL"]
@@ -338,7 +390,7 @@ def test_live_postgres_instance(policy):
         list(pool.map(_write_concurrent, range(18)))
     assert live_pg.verify_hash_chain().valid
 
-    # 2. Multi-tenant creation with encrypted Stripe secrets + scoped RBAC key
+    # 2. Multi-tenant creation + graduation PATCH with encrypted Stripe secrets & Slack webhook
     tid = f"ci_tenant_{os.getpid()}"
     live_pg.create_tenant(
         TenantCreateRequest(
@@ -349,9 +401,20 @@ def test_live_postgres_instance(policy):
             stripe_webhook_secret="whsec_live_pg_secret",
         )
     )
+    graduated = live_pg.update_tenant(
+        tid,
+        TenantUpdateRequest(
+            execution_mode="live",
+            escalation_webhook_url="https://hooks.slack.com/services/TCI/BCI/livepg",
+        ),
+    )
+    assert graduated.execution_mode == "live"
+    assert graduated.escalation_webhook_configured is True
+
     runtime = live_pg.get_tenant_runtime_secrets(tid)
     assert runtime["stripe_api_key"] == "sk_test_live_pg_secret"
     assert runtime["stripe_webhook_secret"] == "whsec_live_pg_secret"
+    assert runtime["escalation_webhook_url"] == "https://hooks.slack.com/services/TCI/BCI/livepg"
 
     issued = live_pg.issue_api_key(tid, ApiKeyCreateRequest(name="CI Key", role="telemetry"))
     principal = live_pg.authenticate_api_key(issued.raw_api_key)

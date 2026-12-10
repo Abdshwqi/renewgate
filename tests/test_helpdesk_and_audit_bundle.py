@@ -57,6 +57,7 @@ def test_helpdesk_adapter_stripe_live_and_direct_escalation_modes(tmp_path: Path
                 "provider": "zendesk",
                 "ticket_id": "zd_9001",
                 "customer_name": "Sara",
+                "customer_id": "cus_stripe_1",  # the ticket requester, as the helpdesk knows them
                 "stripe_invoice_id": "in_clean_1",
                 "requested_at": iso(requested),
             },

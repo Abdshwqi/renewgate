@@ -7,6 +7,11 @@ Environment:
     RENEWGATE_API_URL    FastAPI gateway URL (default: http://127.0.0.1:8000)
     RENEWGATE_API_KEY    Scoped tenant or master X-API-Key
     RENEWGATE_TENANT_ID  Optional X-Tenant-ID header (when using master key)
+    RENEWGATE_MCP_REQUESTER_CUSTOMER_ID / RENEWGATE_MCP_REQUESTER_EMAIL
+                         The signed-in customer this conversation belongs to, set by the host
+                         that launches the server (one process per conversation). The agent can
+                         never supply or change them. Without them, every evaluation goes to a
+                         human, because RenewGate cannot tell who is asking.
 """
 
 from __future__ import annotations
@@ -29,8 +34,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Never approve or execute a refund outside this tool. Pass only the support ticket ID and "
             "the Stripe invoice and/or charge ID: billing, dispute and refund history are fetched from "
             "Stripe, the plan tier comes from Stripe, product usage comes from RenewGate's telemetry "
-            "store, and the request time defaults to server time. You cannot supply or override any "
-            "of those facts."
+            "store, and the request time defaults to server time. The customer you are talking to is "
+            "bound to this session by the host; a request for an invoice that belongs to someone else "
+            "goes to a human. You cannot supply or override any of those facts."
         ),
         "inputSchema": {
             "type": "object",
@@ -74,6 +80,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _clean(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return None
+    return value.strip()
+
+
 class RenewGateMCPServer:
     """Stateless MCP JSON-RPC 2.0 dispatcher backed by the RenewGate HTTP API."""
 
@@ -83,12 +95,23 @@ class RenewGateMCPServer:
         api_url: str | None = None,
         api_key: str | None = None,
         tenant_id: str | None = None,
+        requester_customer_id: str | None = None,
+        requester_email: str | None = None,
         transport: httpx.BaseTransport | None = None,
         client: httpx.Client | None = None,
     ):
         self.api_url = (api_url or os.environ.get("RENEWGATE_API_URL") or "http://127.0.0.1:8000").rstrip("/")
         self.api_key = api_key if api_key is not None else os.environ.get("RENEWGATE_API_KEY")
         self.tenant_id = tenant_id if tenant_id is not None else os.environ.get("RENEWGATE_TENANT_ID")
+        # Bound by the host per conversation, never taken from tool arguments.
+        self.requester_customer_id = _clean(
+            requester_customer_id
+            if requester_customer_id is not None
+            else os.environ.get("RENEWGATE_MCP_REQUESTER_CUSTOMER_ID")
+        )
+        self.requester_email = _clean(
+            requester_email if requester_email is not None else os.environ.get("RENEWGATE_MCP_REQUESTER_EMAIL")
+        )
         self._transport = transport
         self._client = client
 
@@ -140,6 +163,10 @@ class RenewGateMCPServer:
                         "isError": True,
                     }
                 stripe_payload = {k: arguments[k] for k in EVALUATE_ARGUMENT_KEYS if k in arguments}
+                if self.requester_customer_id:
+                    stripe_payload["requester_customer_id"] = self.requester_customer_id
+                if self.requester_email:
+                    stripe_payload["requester_email"] = self.requester_email
                 status, data = self._api_request("POST", "/v1/evaluate/stripe", json_body=stripe_payload)
             else:
                 return {

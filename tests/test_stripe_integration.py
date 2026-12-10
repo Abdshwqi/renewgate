@@ -31,6 +31,7 @@ class MockStripeServer:
             "in_clean_1": {
                 "id": "in_clean_1",
                 "customer": "cus_stripe_1",
+                "customer_email": "owner@example.com",
                 "charge": "ch_clean_1",
                 "billing_reason": "subscription_cycle",
                 "paid": True,
@@ -119,6 +120,8 @@ def _stripe_eval_payload(**overrides: Any) -> dict[str, Any]:
         "ticket_id": "tkt_stripe_001",
         "stripe_invoice_id": "in_clean_1",
         "requested_at": iso(REQUESTED_AT),
+        # The ticket's requester, as the integration knows them: the invoice's own customer.
+        "requester_customer_id": "cus_stripe_1",
     }
     payload.update(overrides)
     return {k: v for k, v in payload.items() if v is not None}

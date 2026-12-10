@@ -22,7 +22,7 @@ def test_evaluate_auto_approve_and_ledger_row(client, db_path):
     body = r.json()
     assert body["verdict"] == "AUTO_APPROVE"
     assert set(body) == {"decision_id", "verdict", "policy_version", "rule_results", "missing_signals"}
-    assert len(body["rule_results"]) == 11
+    assert len(body["rule_results"]) == 12
     assert ledger_rows(db_path) == 1
     assert client.app.state.ledger.verify_hash_chain().valid
 

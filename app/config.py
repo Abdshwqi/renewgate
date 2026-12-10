@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from engine.models import validate_escalation_webhook_url
 from engine.paths import PROJECT_ROOT, db_path_from_env, policy_path_from_env
 from ledger.crypto import SecretBox, SecretEncryptionError
 
@@ -97,6 +98,7 @@ class Settings:
     secrets_encryption_key: str | None = None
     require_secrets_encryption: bool = False
     rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE
+    escalation_webhook_url: str | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -124,6 +126,7 @@ class Settings:
             rate_limit_per_minute=_parse_positive_int_env(
                 "RENEWGATE_RATE_LIMIT_PER_MINUTE", DEFAULT_RATE_LIMIT_PER_MINUTE
             ),
+            escalation_webhook_url=_clean_optional_env("RENEWGATE_ESCALATION_WEBHOOK_URL"),
         )
         settings.validate()
         return settings
@@ -192,3 +195,8 @@ class Settings:
             self.rate_limit_per_minute <= 0
         ):
             raise ConfigurationError("rate_limit_per_minute must be a positive integer")
+        if self.escalation_webhook_url is not None:
+            try:
+                validate_escalation_webhook_url(self.escalation_webhook_url)
+            except ValueError as exc:
+                raise ConfigurationError(f"RENEWGATE_ESCALATION_WEBHOOK_URL is invalid: {exc}") from exc

@@ -42,6 +42,7 @@ from engine.models import (
     ReconciliationRequest,
     TenantConfig,
     TenantCreateRequest,
+    TenantUpdateRequest,
     UsageIngestRequest,
     UsageIngestResponse,
     UsageSignalSnapshot,
@@ -100,12 +101,13 @@ def record_hash_payload(row: Any) -> dict[str, Any]:
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tenants (
-    tenant_id             TEXT PRIMARY KEY,
-    display_name          TEXT NOT NULL,
-    execution_mode        TEXT NOT NULL CHECK (execution_mode IN ('decision_only','shadow','live')),
-    stripe_api_key        TEXT,
-    stripe_webhook_secret TEXT,
-    created_at            TEXT NOT NULL
+    tenant_id              TEXT PRIMARY KEY,
+    display_name           TEXT NOT NULL,
+    execution_mode         TEXT NOT NULL CHECK (execution_mode IN ('decision_only','shadow','live')),
+    stripe_api_key         TEXT,
+    stripe_webhook_secret  TEXT,
+    escalation_webhook_url TEXT,
+    created_at             TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tenant_api_keys (
@@ -302,6 +304,10 @@ def _migrate_legacy_sqlite(conn: sqlite3.Connection) -> None:
         if cols and "tenant_id" not in cols:
             conn.execute(f"ALTER TABLE {tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
 
+    tenant_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tenants)").fetchall()}
+    if tenant_cols and "escalation_webhook_url" not in tenant_cols:
+        conn.execute("ALTER TABLE tenants ADD COLUMN escalation_webhook_url TEXT")
+
     rec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reconciliations)").fetchall()}
     for column in ("recorded_by", "prev_hash", "record_hash"):
         if rec_cols and column not in rec_cols:
@@ -384,30 +390,37 @@ class Ledger:
 
     def _verify_and_rotate_secrets_in_txn(self, conn: sqlite3.Connection) -> int:
         rows = conn.execute(
-            "SELECT tenant_id, stripe_api_key, stripe_webhook_secret FROM tenants"
+            "SELECT tenant_id, stripe_api_key, stripe_webhook_secret, escalation_webhook_url FROM tenants"
         ).fetchall()
         rotated = 0
         for row in rows:
             tid = row["tenant_id"]
             sk = row["stripe_api_key"]
             wh = row["stripe_webhook_secret"]
+            esc = row["escalation_webhook_url"]
             # Always decrypt to verify key validity / fail-closed if encrypted without key
             plain_sk = self._secret_box.decrypt(sk, tenant_id=tid)
             plain_wh = self._secret_box.decrypt(wh, tenant_id=tid)
+            plain_esc = self._secret_box.decrypt(esc, tenant_id=tid)
             if self._secret_box.enabled and (
                 self._secret_box.needs_reencryption(sk, tenant_id=tid)
                 or self._secret_box.needs_reencryption(wh, tenant_id=tid)
+                or self._secret_box.needs_reencryption(esc, tenant_id=tid)
             ):
                 conn.execute(
-                    "UPDATE tenants SET stripe_api_key = ?, stripe_webhook_secret = ? WHERE tenant_id = ?",
+                    "UPDATE tenants SET stripe_api_key = ?, stripe_webhook_secret = ?, "
+                    "escalation_webhook_url = ? WHERE tenant_id = ?",
                     (
                         self._secret_box.encrypt(plain_sk, tenant_id=tid),
                         self._secret_box.encrypt(plain_wh, tenant_id=tid),
+                        self._secret_box.encrypt(plain_esc, tenant_id=tid),
                         tid,
                     ),
                 )
                 rotated += 1
-            elif not self._secret_box.enabled and (is_encrypted_envelope(sk) or is_encrypted_envelope(wh)):
+            elif not self._secret_box.enabled and (
+                is_encrypted_envelope(sk) or is_encrypted_envelope(wh) or is_encrypted_envelope(esc)
+            ):
                 # Unreachable because decrypt() above already raised SecretEncryptionError, kept for clarity
                 raise AssertionError("encrypted tenant secrets must fail closed without key")
         return rotated
@@ -451,15 +464,24 @@ class Ledger:
         stripe_api_key: str | None,
         stripe_webhook_secret: str | None,
         seed_policy: PolicyConfig,
+        escalation_webhook_url: str | None = None,
     ) -> None:
         enc_sk = self._secret_box.encrypt(stripe_api_key, tenant_id="default")
         enc_wh = self._secret_box.encrypt(stripe_webhook_secret, tenant_id="default")
         with self._write_txn() as conn:
-            conn.execute(
-                "UPDATE tenants SET execution_mode = ?, stripe_api_key = ?, stripe_webhook_secret = ? "
-                "WHERE tenant_id = 'default'",
-                (execution_mode, enc_sk, enc_wh),
-            )
+            if escalation_webhook_url is not None:
+                enc_esc = self._secret_box.encrypt(escalation_webhook_url, tenant_id="default")
+                conn.execute(
+                    "UPDATE tenants SET execution_mode = ?, stripe_api_key = ?, stripe_webhook_secret = ?, "
+                    "escalation_webhook_url = ? WHERE tenant_id = 'default'",
+                    (execution_mode, enc_sk, enc_wh, enc_esc),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tenants SET execution_mode = ?, stripe_api_key = ?, stripe_webhook_secret = ? "
+                    "WHERE tenant_id = 'default'",
+                    (execution_mode, enc_sk, enc_wh),
+                )
             self._seed_policy_in_txn(conn, "default", seed_policy)
 
     def _seed_policy_in_txn(self, conn: sqlite3.Connection, tid: str, policy: PolicyConfig) -> None:
@@ -492,18 +514,20 @@ class Ledger:
         initial_policy = request.initial_policy or fallback_policy or PolicyConfig()
         enc_sk = self._secret_box.encrypt(request.stripe_api_key, tenant_id=tid)
         enc_wh = self._secret_box.encrypt(request.stripe_webhook_secret, tenant_id=tid)
+        enc_esc = self._secret_box.encrypt(request.escalation_webhook_url, tenant_id=tid)
         with self._write_txn() as conn:
             if conn.execute("SELECT 1 FROM tenants WHERE tenant_id = ?", (tid,)).fetchone() is not None:
                 raise TenantAlreadyExistsError(tid)
             conn.execute(
                 "INSERT INTO tenants (tenant_id, display_name, execution_mode, stripe_api_key, "
-                "stripe_webhook_secret, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "stripe_webhook_secret, escalation_webhook_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     tid,
                     request.display_name,
                     request.execution_mode,
                     enc_sk,
                     enc_wh,
+                    enc_esc,
                     now,
                 ),
             )
@@ -517,6 +541,57 @@ class Ledger:
                 (tid, reconciliation_genesis_hash(tid)),
             )
             self._seed_policy_in_txn(conn, tid, initial_policy)
+        return self.get_tenant(tid)
+
+    def update_tenant(
+        self,
+        tenant_id: str,
+        request: TenantUpdateRequest,
+        *,
+        fallback_stripe_api_key: str | None = None,
+    ) -> TenantConfig:
+        tid = validate_tenant_id(tenant_id)
+        fields = request.model_fields_set
+        with self._write_txn() as conn:
+            row = conn.execute("SELECT * FROM tenants WHERE tenant_id = ?", (tid,)).fetchone()
+            if row is None:
+                raise TenantNotFoundError(tid)
+            plain_sk = self._secret_box.decrypt(row["stripe_api_key"], tenant_id=tid)
+            plain_wh = self._secret_box.decrypt(row["stripe_webhook_secret"], tenant_id=tid)
+            plain_esc = self._secret_box.decrypt(row["escalation_webhook_url"], tenant_id=tid)
+
+            new_name = request.display_name if "display_name" in fields else row["display_name"]
+            new_mode = request.execution_mode if "execution_mode" in fields else row["execution_mode"]
+            next_plain_sk = request.stripe_api_key if "stripe_api_key" in fields else plain_sk
+            next_plain_wh = request.stripe_webhook_secret if "stripe_webhook_secret" in fields else plain_wh
+            next_plain_esc = (
+                request.escalation_webhook_url if "escalation_webhook_url" in fields else plain_esc
+            )
+
+            has_effective_sk = bool(next_plain_sk or (tid == "default" and fallback_stripe_api_key))
+            if new_mode == "live" and not has_effective_sk:
+                raise ValueError("execution_mode='live' requires stripe_api_key to be configured")
+
+            stored_sk = (
+                self._secret_box.encrypt(next_plain_sk, tenant_id=tid)
+                if "stripe_api_key" in fields
+                else row["stripe_api_key"]
+            )
+            stored_wh = (
+                self._secret_box.encrypt(next_plain_wh, tenant_id=tid)
+                if "stripe_webhook_secret" in fields
+                else row["stripe_webhook_secret"]
+            )
+            stored_esc = (
+                self._secret_box.encrypt(next_plain_esc, tenant_id=tid)
+                if "escalation_webhook_url" in fields
+                else row["escalation_webhook_url"]
+            )
+            conn.execute(
+                "UPDATE tenants SET display_name = ?, execution_mode = ?, stripe_api_key = ?, "
+                "stripe_webhook_secret = ?, escalation_webhook_url = ? WHERE tenant_id = ?",
+                (new_name, new_mode, stored_sk, stored_wh, stored_esc, tid),
+            )
         return self.get_tenant(tid)
 
     def get_tenant(self, tenant_id: str) -> TenantConfig:
@@ -534,6 +609,7 @@ class Ledger:
             execution_mode=row["execution_mode"],
             stripe_api_key_configured=bool(row["stripe_api_key"]),
             stripe_webhook_secret_configured=bool(row["stripe_webhook_secret"]),
+            escalation_webhook_configured=bool(row["escalation_webhook_url"]),
             active_policy_version=active["policy_version"] if active else None,
             created_at=row["created_at"],
         )
@@ -542,7 +618,8 @@ class Ledger:
         tid = validate_tenant_id(tenant_id)
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT execution_mode, stripe_api_key, stripe_webhook_secret FROM tenants WHERE tenant_id = ?",
+                "SELECT execution_mode, stripe_api_key, stripe_webhook_secret, escalation_webhook_url "
+                "FROM tenants WHERE tenant_id = ?",
                 (tid,),
             ).fetchone()
         if row is None:
@@ -551,6 +628,7 @@ class Ledger:
             "execution_mode": row["execution_mode"],
             "stripe_api_key": self._secret_box.decrypt(row["stripe_api_key"], tenant_id=tid),
             "stripe_webhook_secret": self._secret_box.decrypt(row["stripe_webhook_secret"], tenant_id=tid),
+            "escalation_webhook_url": self._secret_box.decrypt(row["escalation_webhook_url"], tenant_id=tid),
         }
 
     def list_tenants(self) -> list[TenantConfig]:

@@ -84,7 +84,8 @@ def test_mcp_agent_cannot_forge_usage_and_evaluates_with_least_privilege_key(tmp
             json={"name": "Support AI Agent", "role": "evaluator"},
         ).json()["raw_api_key"]
 
-        mcp = RenewGateMCPServer(api_key=evaluator_key, client=tc)
+        # The host binds the signed-in customer to this MCP session; the agent cannot.
+        mcp = RenewGateMCPServer(api_key=evaluator_key, client=tc, requester_customer_id="cus_stripe_1")
 
         # 1a. AI agent attempts to call removed ingest_usage_events tool -> rejected
         attempt = mcp.handle_message(

@@ -1,4 +1,4 @@
-# RenewGate (`v0.4.0` — Production Cloud & AI Guardrail Edition)
+# RenewGate (`v1.0.0` — Commercial SaaS & AI Guardrail Edition)
 
 **Multi-tenant, deterministic, fail-closed Subscription Renewal Refund Eligibility, Stripe Execution & AI Support Agent Guardrail Engine for B2C/SaaS.**
 
@@ -8,7 +8,7 @@ RenewGate turns that into one deterministic verdict — `AUTO_APPROVE`, `AUTO_DE
 
 ---
 
-## Commercial SaaS & AI Guardrail Capabilities (`v0.3.0`)
+## Commercial SaaS & AI Guardrail Capabilities (`v1.0.0`)
 
 1. **Multi-Tenancy & Scoped RBAC API Keys:**
    * Full tenant isolation (`tenant_id`) across PostgreSQL and SQLite, with tenant-bound genesis hashes (`sha256("renewgate:genesis:" + tenant_id)`) so cross-tenant row tampering breaks `verify_hash_chain()`.
@@ -21,15 +21,20 @@ RenewGate turns that into one deterministic verdict — `AUTO_APPROVE`, `AUTO_DE
    * `POST /v1/evaluate/stripe` fetches invoice, charge, 12-month refund history, open disputes and the plan tier directly from Stripe, takes usage from the telemetry store and the request time from the server clock, runs `decision_only`, `shadow` (`not_executed`), or `live` (`Idempotency-Key: renewgate_{decision_id}`), and reconciles signed `POST /v1/webhooks/stripe/{tenant_id}` events.
    * `POST /v1/integrations/helpdesk/evaluate` returns ready-to-apply Zendesk/Intercom tags, timeline internal notes, ticket status, and customer reply templates.
 5. **MCP Server for AI Customer Support Agents (`python -m mcp_server`):**
-   * Stdio JSON-RPC 2.0 Model Context Protocol server exposing `evaluate_renewal_refund`, `get_active_refund_policy`, and `verify_audit_chain` (usage ingestion is deliberately excluded so AI agents cannot forge zero-usage heartbeats). `evaluate_renewal_refund` accepts only a ticket ID and Stripe invoice/charge ID (plus an optional recent `requested_at`); any agent-supplied billing, usage or plan-tier fact is refused.
+   * Stdio JSON-RPC 2.0 Model Context Protocol server exposing `evaluate_renewal_refund`, `get_active_refund_policy`, and `verify_audit_chain` (usage ingestion is deliberately excluded so AI agents cannot forge zero-usage heartbeats). `evaluate_renewal_refund` accepts only a ticket ID and Stripe invoice/charge ID (plus an optional recent `requested_at`); any agent-supplied billing, usage, plan-tier or requester fact is refused. The customer the conversation belongs to is bound by the host that launches the server (`RENEWGATE_MCP_REQUESTER_CUSTOMER_ID` / `RENEWGATE_MCP_REQUESTER_EMAIL`).
 6. **HMAC-Signed CFO Audit Bundles:**
-   * `GET /v1/audit/export` exports a cryptographically signed JSON compliance bundle verifiable offline via `python scripts/verify_audit_bundle.py bundle.json --key <secret>`.
+   * `GET /v1/audit/export` exports a cryptographically signed JSON compliance bundle (covering both the decision hash chain and the reconciliation hash chain) verifiable offline via `python scripts/verify_audit_bundle.py bundle.json --key <secret>`.
+7. **Real-Time Escalation Alerts, Tenant Graduation & Bilingual ROI Landing Page:**
+   * Configure a per-tenant Slack Incoming Webhook or generic HTTPS endpoint (`escalation_webhook_url`, encrypted at rest with AES-256-GCM and protected against SSRF) to receive instant alerts whenever a Stripe-verified decision escalates (`ESCALATE_TO_HUMAN`). Advisory decisions on caller-supplied facts never alert. Alerts are sent in the background (the evaluation never waits for the endpoint), Slack text is escaped so ids cannot inject links or mentions, and generic webhooks carry `X-RenewGate-Signature: hmac-sha256=<hex>` over the raw body, keyed with the tenant's own secret from `GET /v1/admin/tenants/{tenant_id}/escalation-signing-secret`.
+   * Graduate tenants smoothly from `decision_only` -> `shadow` -> `live` and rotate Stripe credentials live via `PATCH /v1/admin/tenants/{tenant_id}`.
+   * Built-in bilingual (English / Arabic) commercial landing page & interactive annual ROI calculator served at `GET /`. See [PILOT_ONBOARDING.md](docs/PILOT_ONBOARDING.md) for the full cloud go-live & customer onboarding playbook.
 
 ---
 
 ## Security Model (what may move money)
 
 * **Only server-verified facts can trigger execution.** `shadow`/`live` execution applies only to `POST /v1/evaluate/stripe` and the helpdesk endpoint with `lookup_from_stripe=true`, where billing facts and plan tier come from Stripe, usage from the telemetry store, and `requested_at` from the server clock. If a caller-supplied `requested_at` lags server receipt by more than `RENEWGATE_MAX_REQUEST_AGE_MINUTES` (default 15), the decision is recorded in the audit ledger and escalated to `ESCALATE_TO_HUMAN` via `TIMESTAMP_ANOMALY` (never dropped on the floor, never auto-refunded).
+* **Only the invoice's own customer gets an automatic decision.** Stripe-path callers say who opened the ticket: `requester_customer_id` (Stripe customer id) and/or `requester_email` on `POST /v1/evaluate/stripe`, `customer_id` and/or `requester_email` on the helpdesk endpoint. Every identifier given must match the invoice's Stripe customer (email compared case-insensitively with the invoice's `customer_email`); otherwise, or when none is given, the Tier-1 rule `REQUESTER_NOT_VERIFIED` escalates to a human and nothing is executed. `billing_context` is returned only on a match, so naming someone else's invoice reveals nothing about it. Only the match outcome is stored in the ledger, never the email. The identity must come from the integration (the helpdesk's ticket requester, the host's signed-in user), never from text an AI agent wrote.
 * **Tenant secrets encrypted at rest.** Set `RENEWGATE_SECRETS_ENCRYPTION_KEY` (comma-separated for zero-downtime key rotation) and `RENEWGATE_REQUIRE_SECRETS_ENCRYPTION=true` to encrypt every tenant's `stripe_api_key` and `stripe_webhook_secret` with **AES-256-GCM** bound to `AAD = tenant_id`.
 * **Per-key sliding-window rate limiting.** Each API key may make `RENEWGATE_RATE_LIMIT_PER_MINUTE` requests per minute (default `120`, HTTP `429` + `Retry-After`), and all keys of one tenant together at most 4x that. A runaway AI agent's evaluator key therefore cannot starve the tenant's telemetry or reviewer keys, nor other tenants. Limits are kept in memory per worker process.
 * **Webhooks are throttled only after verification fails.** Correctly signed Stripe deliveries are never rate limited; forged, unsigned or misrouted deliveries count against the sender IP's budget, so forged traffic cannot block refund reconciliation.
@@ -74,12 +79,15 @@ streamlit run dashboard/app.py
       "args": ["-m", "mcp_server"],
       "env": {
         "RENEWGATE_API_URL": "http://127.0.0.1:8000",
-        "RENEWGATE_API_KEY": "rg_live_acme_your_evaluator_key"
+        "RENEWGATE_API_KEY": "rg_live_acme_your_evaluator_key",
+        "RENEWGATE_MCP_REQUESTER_EMAIL": "signed-in-customer@example.com"
       }
     }
   }
 }
 ```
+
+Set `RENEWGATE_MCP_REQUESTER_CUSTOMER_ID` and/or `RENEWGATE_MCP_REQUESTER_EMAIL` per conversation, from the customer your platform has signed in, by launching one server process per conversation. If one server serves every conversation, leave them unset: evaluations then always go to a human, because RenewGate cannot tell who is asking.
 
 ---
 
@@ -99,7 +107,8 @@ streamlit run dashboard/app.py
 | `RENEWGATE_RATE_LIMIT_PER_MINUTE` | `120` | Requests per 60s per API key (a tenant's keys together: 4x this); also the budget for failed webhook deliveries per sender IP. `HTTP 429` + `Retry-After`. |
 | `RENEWGATE_STRIPE_API_KEY` | — | Default tenant Stripe secret key (`sk_test_...` / `sk_live_...`). |
 | `RENEWGATE_STRIPE_WEBHOOK_SECRET` | — | Default tenant `whsec_...` secret for `Stripe-Signature` HMAC-SHA256 verification. |
-| `RENEWGATE_AUDIT_SIGNING_KEY` | — | Secret key used by `GET /v1/audit/export` and `scripts/verify_audit_bundle.py`. |
+| `RENEWGATE_ESCALATION_WEBHOOK_URL` | — | Optional HTTPS / Slack Incoming Webhook URL for `default` tenant `ESCALATE_TO_HUMAN` alerts (encrypted at rest). |
+| `RENEWGATE_AUDIT_SIGNING_KEY` | — | Secret key used by `GET /v1/audit/export` and `scripts/verify_audit_bundle.py`. Escalation webhooks are signed with per-tenant secrets derived from it; never hand this key to a tenant. Rotating it changes every tenant's escalation signing secret. |
 
 ---
 
@@ -107,8 +116,11 @@ streamlit run dashboard/app.py
 
 | Method & Path | Roles | Purpose |
 | --- | --- | --- |
-| `POST /v1/admin/tenants` | Master `admin` | Provision an isolated SaaS tenant with execution mode, Stripe credentials, and initial policy. |
+| `GET /` | Public | Bilingual (EN / AR) commercial landing page & interactive annual ROI calculator. |
+| `POST /v1/admin/tenants` | Master `admin` | Provision an isolated SaaS tenant with execution mode, Stripe credentials, escalation webhook, and initial policy. |
 | `GET /v1/admin/tenants` | `admin` | List tenants (all for master key; self for tenant admin). |
+| `PATCH /v1/admin/tenants/{tid}` | `admin` | Graduate a tenant (`decision_only` -> `shadow` -> `live`), rotate Stripe secrets, or configure Slack/HTTPS escalation webhooks. |
+| `GET /v1/admin/tenants/{tid}/escalation-signing-secret` | `admin` (own tenant) | The secret the tenant's generic escalation webhook verifies `X-RenewGate-Signature` with. |
 | `POST /v1/admin/tenants/{tid}/keys` | `admin` | Issue a scoped `admin`, `evaluator`, `telemetry`, `reviewer`, or `auditor` API key (raw key shown once). |
 | `DELETE /v1/admin/keys/{key_id}` | `admin` | Immediately revoke an API key. |
 | `GET /v1/policy`, `GET /v1/policies` | Any role | Read active policy or list immutable policy version history. |
@@ -116,8 +128,8 @@ streamlit run dashboard/app.py
 | `POST /v1/policies/{ver}/activate` | `admin` | Atomically switch the tenant's active policy version without restart. |
 | `POST /v1/usage/events` | `admin`, `telemetry` | Idempotently ingest customer product usage events and sync heartbeats (isolated from `evaluator`). |
 | `POST /v1/evaluate` | `admin`, `evaluator` | Advisory evaluation of a caller-supplied payload (stored usage used if omitted); appended to the ledger, **never executed**. |
-| `POST /v1/evaluate/stripe` | `admin`, `evaluator` | Fetch Stripe billing/dispute/refund context and plan tier, resolve stored usage, evaluate at server time, and execute `shadow`/`live`. Rejects caller usage fields (422) and a `plan_tier` that differs from Stripe (409). Escalates non-renewal invoices (`NOT_A_RENEWAL_INVOICE`); `502` if the charge is not the invoice's payment or belongs to another customer. |
-| `POST /v1/integrations/helpdesk/evaluate` | `admin`, `evaluator` | Evaluate Zendesk/Intercom ticket and return tags, internal note, status, and reply template (`lookup_from_stripe=false` is advisory only). |
+| `POST /v1/evaluate/stripe` | `admin`, `evaluator` | Fetch Stripe billing/dispute/refund context and plan tier, resolve stored usage, evaluate at server time, and execute `shadow`/`live`. Rejects caller usage fields (422) and a `plan_tier` that differs from Stripe (409). Escalates non-renewal invoices (`NOT_A_RENEWAL_INVOICE`) and requesters that are not the invoice's customer (`REQUESTER_NOT_VERIFIED`, from `requester_customer_id` / `requester_email`); `502` if the charge is not the invoice's payment or belongs to another customer. |
+| `POST /v1/integrations/helpdesk/evaluate` | `admin`, `evaluator` | Evaluate Zendesk/Intercom ticket and return tags, internal note, status, and reply template (`lookup_from_stripe=false` is advisory only). With `lookup_from_stripe=true`, `customer_id` / `requester_email` identify the ticket's requester and must match the invoice's customer. |
 | `POST /v1/webhooks/stripe[/{tid}]` | `Stripe-Signature` | Verify HMAC-SHA256 webhook signature and append refund status updates to `reconciliations`. |
 | `POST /v1/reconcile/{decision_id}` | `admin`, `reviewer` | Record human reviewer override (`APPROVED`/`REJECTED`) or Stripe execution status. `recorded_by` is set from the API key; `reviewer_id` is a self-reported label. |
 | `GET /v1/decisions`, `GET /v1/metrics` | `admin`, `reviewer`, `auditor` | Tenant escalation queue feed (each item has `facts_source`) and operational ROI metrics (advisory decisions excluded). |

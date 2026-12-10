@@ -17,6 +17,7 @@ from engine.models import (
     EngineInput,
     PolicyConfig,
     RefundEvaluationRequest,
+    RequesterMatch,
     RuleEffect,
     RuleResult,
     Verdict,
@@ -31,6 +32,7 @@ RULE_ORDER: tuple[str, ...] = (
     "TIMESTAMP_ANOMALY",
     "CURRENCY_MISMATCH",
     "NOT_A_RENEWAL_INVOICE",
+    "REQUESTER_NOT_VERIFIED",
     "RENEWAL_WINDOW_EXCEEDED",
     "PRIOR_REFUND_IN_CYCLE",
     "USAGE_TIMESTAMP_ANOMALY",
@@ -45,6 +47,7 @@ RULE_EFFECTS: dict[str, RuleEffect] = {
     "TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",
     "CURRENCY_MISMATCH": "ESCALATE_TO_HUMAN",
     "NOT_A_RENEWAL_INVOICE": "ESCALATE_TO_HUMAN",
+    "REQUESTER_NOT_VERIFIED": "ESCALATE_TO_HUMAN",
     "RENEWAL_WINDOW_EXCEEDED": "AUTO_DENY",
     "PRIOR_REFUND_IN_CYCLE": "AUTO_DENY",
     "USAGE_TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",
@@ -55,7 +58,13 @@ RULE_EFFECTS: dict[str, RuleEffect] = {
 }
 
 TIER1_ESCALATE = frozenset(
-    {"OPEN_DISPUTE_DETECTED", "TIMESTAMP_ANOMALY", "CURRENCY_MISMATCH", "NOT_A_RENEWAL_INVOICE"}
+    {
+        "OPEN_DISPUTE_DETECTED",
+        "TIMESTAMP_ANOMALY",
+        "CURRENCY_MISMATCH",
+        "NOT_A_RENEWAL_INVOICE",
+        "REQUESTER_NOT_VERIFIED",
+    }
 )
 TIER2_DENY = frozenset({"RENEWAL_WINDOW_EXCEEDED", "PRIOR_REFUND_IN_CYCLE"})
 TIER3_ESCALATE = frozenset(
@@ -109,6 +118,47 @@ def _not_a_renewal_invoice(r: EngineInput, p: PolicyConfig) -> str | None:
             "only subscription renewal invoices are decided automatically."
         )
     return None
+
+
+def _requester_not_verified(r: EngineInput, p: PolicyConfig) -> str | None:
+    # Tier 1: without proof that the requester owns the invoice, even a deny would tell a
+    # stranger about someone else's renewal, so a human decides.
+    if r.requester_match == "mismatch":
+        return (
+            "The requester's customer id or email does not match the Stripe customer on this invoice; "
+            "a human must confirm who is asking."
+        )
+    if r.requester_match == "not_provided":
+        return (
+            "No requester identity was provided, so RenewGate cannot confirm that the requester "
+            "owns this invoice."
+        )
+    return None
+
+
+def match_requester(
+    *,
+    requester_customer_id: str | None,
+    requester_email: str | None,
+    invoice_customer_id: str,
+    invoice_customer_email: str | None,
+) -> RequesterMatch:
+    """Compare the requester's identity with the customer Stripe reports for the invoice.
+
+    Every identifier given must match: one that does not (or an email when Stripe has none
+    to compare with) is a mismatch.
+    """
+    matched_by: RequesterMatch | None = None
+    if requester_customer_id is not None:
+        if requester_customer_id.strip() != invoice_customer_id.strip():
+            return "mismatch"
+        matched_by = "customer_id"
+    if requester_email is not None:
+        stripe_email = (invoice_customer_email or "").strip().casefold()
+        if not stripe_email or requester_email.strip().casefold() != stripe_email:
+            return "mismatch"
+        matched_by = matched_by or "email"
+    return matched_by or "not_provided"
 
 
 def _renewal_window(r: EngineInput, p: PolicyConfig) -> str | None:
@@ -176,6 +226,7 @@ RULE_CHECKS: dict[str, _Check] = {
     "TIMESTAMP_ANOMALY": _timestamp_anomaly,
     "CURRENCY_MISMATCH": _currency_mismatch,
     "NOT_A_RENEWAL_INVOICE": _not_a_renewal_invoice,
+    "REQUESTER_NOT_VERIFIED": _requester_not_verified,
     "RENEWAL_WINDOW_EXCEEDED": _renewal_window,
     "PRIOR_REFUND_IN_CYCLE": _prior_refund_in_cycle,
     "USAGE_TIMESTAMP_ANOMALY": _usage_timestamp_anomaly,
@@ -191,6 +242,7 @@ def to_engine_input(
     *,
     unverified_delayed_request: bool = False,
     billing_reason: str | None = None,
+    requester_match: RequesterMatch | None = None,
 ) -> EngineInput:
     """Promote a validated boundary DTO to the strict layer-2 engine model.
 
@@ -202,6 +254,8 @@ def to_engine_input(
             server_facts["unverified_delayed_request"] = True
         if billing_reason is not None:
             server_facts["billing_reason"] = billing_reason
+        if requester_match is not None:
+            server_facts["requester_match"] = requester_match
         if not server_facts:
             return request
         return EngineInput.model_validate({**request.model_dump(mode="python"), **server_facts})
@@ -210,6 +264,7 @@ def to_engine_input(
             request,
             unverified_delayed_request=unverified_delayed_request,
             billing_reason=billing_reason,
+            requester_match=requester_match,
         )
     raise TypeError("evaluate() requires a RefundEvaluationRequest or EngineInput")
 

@@ -61,6 +61,8 @@ class StripeBillingContext(BaseModel):
     # gateway can leave the renewal check out by omission.
     billing_reason: str = Field(min_length=1)
     detected_plan_tier: str | None = None
+    # The invoice's customer_email, used to check that the requester owns the invoice.
+    customer_email: str | None = None
 
 
 class StripeRefundResult(BaseModel):
@@ -109,6 +111,13 @@ def _billing_reason(invoice: dict[str, Any]) -> str:
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
     return BILLING_REASON_NOT_REPORTED
+
+
+def _customer_email(invoice: dict[str, Any]) -> str | None:
+    raw = invoice.get("customer_email")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
 
 
 def _detect_plan_tier_from_invoice(invoice: dict[str, Any]) -> str | None:
@@ -339,6 +348,7 @@ class HttpStripeGateway:
             has_open_dispute=has_open_dispute,
             billing_reason=_billing_reason(invoice),
             detected_plan_tier=_detect_plan_tier_from_invoice(invoice),
+            customer_email=_customer_email(invoice),
         )
 
     def execute_refund(

@@ -34,6 +34,7 @@ from engine.models import (
     ReconciliationRequest,
     TenantConfig,
     TenantCreateRequest,
+    TenantUpdateRequest,
     UsageIngestRequest,
     UsageIngestResponse,
     UsageSignalSnapshot,
@@ -70,12 +71,13 @@ from ledger.store import (
 POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS tenants (
-        tenant_id             TEXT PRIMARY KEY,
-        display_name          TEXT NOT NULL,
-        execution_mode        TEXT NOT NULL CHECK (execution_mode IN ('decision_only','shadow','live')),
-        stripe_api_key        TEXT,
-        stripe_webhook_secret TEXT,
-        created_at            TEXT NOT NULL
+        tenant_id              TEXT PRIMARY KEY,
+        display_name           TEXT NOT NULL,
+        execution_mode         TEXT NOT NULL CHECK (execution_mode IN ('decision_only','shadow','live')),
+        stripe_api_key         TEXT,
+        stripe_webhook_secret  TEXT,
+        escalation_webhook_url TEXT,
+        created_at             TEXT NOT NULL
     )
     """,
     """
@@ -212,6 +214,7 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
             BEFORE UPDATE OR DELETE ON policies
             FOR EACH ROW EXECUTE FUNCTION renewgate_forbid_mutation();
         END IF;
+        ALTER TABLE tenants ADD COLUMN IF NOT EXISTS escalation_webhook_url TEXT;
         ALTER TABLE reconciliations ADD COLUMN IF NOT EXISTS recorded_by TEXT;
         ALTER TABLE reconciliations ADD COLUMN IF NOT EXISTS prev_hash TEXT;
         ALTER TABLE reconciliations ADD COLUMN IF NOT EXISTS record_hash TEXT;
@@ -300,24 +303,29 @@ class PostgresLedger:
             )
 
     def _verify_and_rotate_secrets_in_txn(self, cur: Any) -> int:
-        cur.execute("SELECT tenant_id, stripe_api_key, stripe_webhook_secret FROM tenants")
+        cur.execute("SELECT tenant_id, stripe_api_key, stripe_webhook_secret, escalation_webhook_url FROM tenants")
         rows = cur.fetchall()
         rotated = 0
         for row in rows:
             tid = row["tenant_id"]
             sk = row["stripe_api_key"]
             wh = row["stripe_webhook_secret"]
+            esc = row["escalation_webhook_url"]
             plain_sk = self._secret_box.decrypt(sk, tenant_id=tid)
             plain_wh = self._secret_box.decrypt(wh, tenant_id=tid)
+            plain_esc = self._secret_box.decrypt(esc, tenant_id=tid)
             if self._secret_box.enabled and (
                 self._secret_box.needs_reencryption(sk, tenant_id=tid)
                 or self._secret_box.needs_reencryption(wh, tenant_id=tid)
+                or self._secret_box.needs_reencryption(esc, tenant_id=tid)
             ):
                 cur.execute(
-                    "UPDATE tenants SET stripe_api_key = %s, stripe_webhook_secret = %s WHERE tenant_id = %s",
+                    "UPDATE tenants SET stripe_api_key = %s, stripe_webhook_secret = %s, "
+                    "escalation_webhook_url = %s WHERE tenant_id = %s",
                     (
                         self._secret_box.encrypt(plain_sk, tenant_id=tid),
                         self._secret_box.encrypt(plain_wh, tenant_id=tid),
+                        self._secret_box.encrypt(plain_esc, tenant_id=tid),
                         tid,
                     ),
                 )
@@ -371,15 +379,24 @@ class PostgresLedger:
         stripe_api_key: str | None,
         stripe_webhook_secret: str | None,
         seed_policy: PolicyConfig,
+        escalation_webhook_url: str | None = None,
     ) -> None:
         enc_sk = self._secret_box.encrypt(stripe_api_key, tenant_id="default")
         enc_wh = self._secret_box.encrypt(stripe_webhook_secret, tenant_id="default")
         with self._write_txn() as cur:
-            cur.execute(
-                "UPDATE tenants SET execution_mode = %s, stripe_api_key = %s, stripe_webhook_secret = %s "
-                "WHERE tenant_id = %s",
-                (execution_mode, enc_sk, enc_wh, "default"),
-            )
+            if escalation_webhook_url is not None:
+                enc_esc = self._secret_box.encrypt(escalation_webhook_url, tenant_id="default")
+                cur.execute(
+                    "UPDATE tenants SET execution_mode = %s, stripe_api_key = %s, stripe_webhook_secret = %s, "
+                    "escalation_webhook_url = %s WHERE tenant_id = %s",
+                    (execution_mode, enc_sk, enc_wh, enc_esc, "default"),
+                )
+            else:
+                cur.execute(
+                    "UPDATE tenants SET execution_mode = %s, stripe_api_key = %s, stripe_webhook_secret = %s "
+                    "WHERE tenant_id = %s",
+                    (execution_mode, enc_sk, enc_wh, "default"),
+                )
             self._seed_policy_in_txn(cur, "default", seed_policy)
 
     def _seed_policy_in_txn(self, cur: Any, tid: str, policy: PolicyConfig) -> None:
@@ -410,19 +427,21 @@ class PostgresLedger:
         initial_policy = request.initial_policy or fallback_policy or PolicyConfig()
         enc_sk = self._secret_box.encrypt(request.stripe_api_key, tenant_id=tid)
         enc_wh = self._secret_box.encrypt(request.stripe_webhook_secret, tenant_id=tid)
+        enc_esc = self._secret_box.encrypt(request.escalation_webhook_url, tenant_id=tid)
         with self._write_txn() as cur:
             cur.execute("SELECT 1 AS ok FROM tenants WHERE tenant_id = %s", (tid,))
             if cur.fetchone() is not None:
                 raise TenantAlreadyExistsError(tid)
             cur.execute(
                 "INSERT INTO tenants (tenant_id, display_name, execution_mode, stripe_api_key, "
-                "stripe_webhook_secret, created_at) VALUES (%s, %s, %s, %s, %s, %s)",
+                "stripe_webhook_secret, escalation_webhook_url, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 (
                     tid,
                     request.display_name,
                     request.execution_mode,
                     enc_sk,
                     enc_wh,
+                    enc_esc,
                     now,
                 ),
             )
@@ -436,6 +455,58 @@ class PostgresLedger:
                 (tid, 0, reconciliation_genesis_hash(tid), 0),
             )
             self._seed_policy_in_txn(cur, tid, initial_policy)
+        return self.get_tenant(tid)
+
+    def update_tenant(
+        self,
+        tenant_id: str,
+        request: TenantUpdateRequest,
+        *,
+        fallback_stripe_api_key: str | None = None,
+    ) -> TenantConfig:
+        tid = validate_tenant_id(tenant_id)
+        fields = request.model_fields_set
+        with self._write_txn() as cur:
+            cur.execute("SELECT * FROM tenants WHERE tenant_id = %s FOR UPDATE", (tid,))
+            row = cur.fetchone()
+            if row is None:
+                raise TenantNotFoundError(tid)
+            plain_sk = self._secret_box.decrypt(row["stripe_api_key"], tenant_id=tid)
+            plain_wh = self._secret_box.decrypt(row["stripe_webhook_secret"], tenant_id=tid)
+            plain_esc = self._secret_box.decrypt(row["escalation_webhook_url"], tenant_id=tid)
+
+            new_name = request.display_name if "display_name" in fields else row["display_name"]
+            new_mode = request.execution_mode if "execution_mode" in fields else row["execution_mode"]
+            next_plain_sk = request.stripe_api_key if "stripe_api_key" in fields else plain_sk
+            next_plain_wh = request.stripe_webhook_secret if "stripe_webhook_secret" in fields else plain_wh
+            next_plain_esc = (
+                request.escalation_webhook_url if "escalation_webhook_url" in fields else plain_esc
+            )
+
+            has_effective_sk = bool(next_plain_sk or (tid == "default" and fallback_stripe_api_key))
+            if new_mode == "live" and not has_effective_sk:
+                raise ValueError("execution_mode='live' requires stripe_api_key to be configured")
+
+            stored_sk = (
+                self._secret_box.encrypt(next_plain_sk, tenant_id=tid)
+                if "stripe_api_key" in fields
+                else row["stripe_api_key"]
+            )
+            stored_wh = (
+                self._secret_box.encrypt(next_plain_wh, tenant_id=tid)
+                if "stripe_webhook_secret" in fields
+                else row["stripe_webhook_secret"]
+            )
+            stored_esc = (
+                self._secret_box.encrypt(next_plain_esc, tenant_id=tid)
+                if "escalation_webhook_url" in fields
+                else row["escalation_webhook_url"]
+            )
+            cur.execute(
+                "UPDATE tenants SET display_name = %s, execution_mode = %s, stripe_api_key = %s, "
+                "stripe_webhook_secret = %s, escalation_webhook_url = %s WHERE tenant_id = %s",
+                (new_name, new_mode, stored_sk, stored_wh, stored_esc, tid),
+            )
         return self.get_tenant(tid)
 
     def get_tenant(self, tenant_id: str) -> TenantConfig:
@@ -453,6 +524,7 @@ class PostgresLedger:
             execution_mode=row["execution_mode"],
             stripe_api_key_configured=bool(row["stripe_api_key"]),
             stripe_webhook_secret_configured=bool(row["stripe_webhook_secret"]),
+            escalation_webhook_configured=bool(row["escalation_webhook_url"]),
             active_policy_version=active["policy_version"] if active else None,
             created_at=row["created_at"],
         )
@@ -461,7 +533,8 @@ class PostgresLedger:
         tid = validate_tenant_id(tenant_id)
         with self._snapshot_read() as cur:
             cur.execute(
-                "SELECT execution_mode, stripe_api_key, stripe_webhook_secret FROM tenants WHERE tenant_id = %s",
+                "SELECT execution_mode, stripe_api_key, stripe_webhook_secret, escalation_webhook_url "
+                "FROM tenants WHERE tenant_id = %s",
                 (tid,),
             )
             row = cur.fetchone()
@@ -471,6 +544,7 @@ class PostgresLedger:
             "execution_mode": row["execution_mode"],
             "stripe_api_key": self._secret_box.decrypt(row["stripe_api_key"], tenant_id=tid),
             "stripe_webhook_secret": self._secret_box.decrypt(row["stripe_webhook_secret"], tenant_id=tid),
+            "escalation_webhook_url": self._secret_box.decrypt(row["escalation_webhook_url"], tenant_id=tid),
         }
 
     def list_tenants(self) -> list[TenantConfig]:

@@ -20,6 +20,7 @@ from engine.models import (
     ExecutionMode,
     ReconciliationRecord,
     reject_caller_usage_fields,
+    validate_requester_email,
 )
 
 HelpdeskProvider = Literal["zendesk", "intercom", "generic"]
@@ -53,7 +54,12 @@ class HelpdeskEvaluateRequest(BaseModel):
 
     # Optional direct-mode billing fields (when lookup_from_stripe=False)
     lookup_from_stripe: bool = True
-    customer_id: str | None = Field(default=None, min_length=1)
+    # With lookup_from_stripe=True, customer_id and requester_email identify the ticket's
+    # requester as the helpdesk knows them; the refund is decided automatically only when
+    # they match the invoice's Stripe customer. With lookup_from_stripe=False, customer_id
+    # is the (caller-supplied) billing customer.
+    customer_id: str | None = Field(default=None, min_length=1, max_length=255)
+    requester_email: str | None = None
     amount_cents: int | None = Field(default=None, gt=0, le=MAX_AMOUNT_CENTS)
     currency: str = "usd"
     renewal_paid_at: AwareDatetime | None = None
@@ -70,6 +76,11 @@ class HelpdeskEvaluateRequest(BaseModel):
     @classmethod
     def _norm_tier(cls, value: str | None) -> str | None:
         return None if value is None else value.lower()
+
+    @field_validator("requester_email", mode="before")
+    @classmethod
+    def _check_requester_email(cls, value: Any) -> str | None:
+        return validate_requester_email(value)
 
     @model_validator(mode="before")
     @classmethod
