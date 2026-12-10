@@ -432,6 +432,9 @@ class ReconciliationRecord(ReconciliationRequest):
     id: int
     decision_id: str
     reconciled_at: str
+    # Authenticated actor that wrote the row (API key id, master key or system component).
+    # reviewer_id above is the caller's self-reported label. None for pre-chain rows.
+    recorded_by: str | None = None
 
 
 # --------------------------------------------------------------------------- #

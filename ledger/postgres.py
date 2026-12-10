@@ -43,6 +43,8 @@ from ledger.store import (
     COUNTED_IN_METRICS_SQL,
     GENESIS_HASH,
     LEDGER_RECORD_COLUMNS,
+    RECONCILIATION_HASHED_COLUMNS,
+    RECONCILIATION_ROW_COLUMNS,
     ChainVerification,
     DecisionNotFoundError,
     LedgerIntegrityError,
@@ -50,8 +52,14 @@ from ledger.store import (
     PolicyVersionConflictError,
     TenantAlreadyExistsError,
     TenantNotFoundError,
+    assemble_tenant_snapshot,
+    combine_verifications,
     compute_record_hash,
     metrics_summary,
+    new_reconciliation_record,
+    reconciliation_genesis_hash,
+    validate_recorded_by,
+    verify_reconciliation_rows,
     record_hash_payload,
     validate_facts_source,
     genesis_hash_for_tenant,
@@ -164,10 +172,21 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
         override_verdict     TEXT CHECK (override_verdict IS NULL OR override_verdict IN ('APPROVED','REJECTED')),
         override_reason      TEXT,
         reconciled_at        TEXT NOT NULL,
+        recorded_by          TEXT,
+        prev_hash            TEXT,
+        record_hash          TEXT,
         FOREIGN KEY (tenant_id, decision_id) REFERENCES audit_ledger(tenant_id, decision_id)
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_reconciliations_decision ON reconciliations(tenant_id, decision_id)",
+    """
+    CREATE TABLE IF NOT EXISTS reconciliation_head (
+        tenant_id        TEXT PRIMARY KEY,
+        row_count        BIGINT NOT NULL,
+        last_record_hash TEXT NOT NULL,
+        legacy_row_count BIGINT NOT NULL
+    )
+    """,
     """
     CREATE OR REPLACE FUNCTION renewgate_forbid_mutation() RETURNS trigger AS $$
     BEGIN
@@ -193,6 +212,9 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
             BEFORE UPDATE OR DELETE ON policies
             FOR EACH ROW EXECUTE FUNCTION renewgate_forbid_mutation();
         END IF;
+        ALTER TABLE reconciliations ADD COLUMN IF NOT EXISTS recorded_by TEXT;
+        ALTER TABLE reconciliations ADD COLUMN IF NOT EXISTS prev_hash TEXT;
+        ALTER TABLE reconciliations ADD COLUMN IF NOT EXISTS record_hash TEXT;
         ALTER TABLE audit_ledger ADD COLUMN IF NOT EXISTS facts_source TEXT
             CHECK (facts_source IS NULL OR facts_source IN ('stripe_verified','caller_supplied'));
         ALTER TABLE tenant_api_keys DROP CONSTRAINT IF EXISTS tenant_api_keys_role_check;
@@ -255,7 +277,27 @@ class PostgresLedger:
                     "INSERT INTO ledger_head (tenant_id, row_count, last_record_hash) VALUES (%s, %s, %s)",
                     ("default", 0, GENESIS_HASH),
                 )
+            self._ensure_reconciliation_heads_in_txn(cur)
             self._verify_and_rotate_secrets_in_txn(cur)
+
+    def _ensure_reconciliation_heads_in_txn(self, cur: Any) -> None:
+        """Give every tenant a reconciliation chain head (also upgrades older databases)."""
+        cur.execute("SELECT tenant_id FROM tenants")
+        for row in cur.fetchall():
+            tid = row["tenant_id"]
+            cur.execute("SELECT 1 AS ok FROM reconciliation_head WHERE tenant_id = %s", (tid,))
+            if cur.fetchone() is not None:
+                continue
+            cur.execute(
+                "SELECT COUNT(*) AS cnt FROM reconciliations WHERE tenant_id = %s AND record_hash IS NULL",
+                (tid,),
+            )
+            legacy = int(cur.fetchone()["cnt"])
+            cur.execute(
+                "INSERT INTO reconciliation_head (tenant_id, row_count, last_record_hash, legacy_row_count) "
+                "VALUES (%s, %s, %s, %s) ON CONFLICT (tenant_id) DO NOTHING",
+                (tid, 0, reconciliation_genesis_hash(tid), legacy),
+            )
 
     def _verify_and_rotate_secrets_in_txn(self, cur: Any) -> int:
         cur.execute("SELECT tenant_id, stripe_api_key, stripe_webhook_secret FROM tenants")
@@ -387,6 +429,11 @@ class PostgresLedger:
             cur.execute(
                 "INSERT INTO ledger_head (tenant_id, row_count, last_record_hash) VALUES (%s, %s, %s)",
                 (tid, 0, genesis_hash_for_tenant(tid)),
+            )
+            cur.execute(
+                "INSERT INTO reconciliation_head (tenant_id, row_count, last_record_hash, legacy_row_count) "
+                "VALUES (%s, %s, %s, %s)",
+                (tid, 0, reconciliation_genesis_hash(tid), 0),
             )
             self._seed_policy_in_txn(cur, tid, initial_policy)
         return self.get_tenant(tid)
@@ -836,35 +883,52 @@ class PostgresLedger:
         request: ReconciliationRequest,
         *,
         tenant_id: str = "default",
+        recorded_by: str,
     ) -> ReconciliationRecord:
         tid = validate_tenant_id(tenant_id)
+        actor = validate_recorded_by(recorded_by)
+        genesis = reconciliation_genesis_hash(tid)
         with self._write_txn() as cur:
+            # Serialize writers per tenant on the chain head before reading the tail.
+            cur.execute(
+                "SELECT row_count, last_record_hash FROM reconciliation_head WHERE tenant_id = %s FOR UPDATE",
+                (tid,),
+            )
+            head = cur.fetchone()
             cur.execute(
                 "SELECT 1 AS ok FROM audit_ledger WHERE tenant_id = %s AND decision_id = %s",
                 (tid, decision_id),
             )
             if cur.fetchone() is None:
                 raise DecisionNotFoundError(decision_id)
-            reconciled_at = _utc_now_iso()
             cur.execute(
-                "INSERT INTO reconciliations (tenant_id, decision_id, stripe_refund_id, actual_stripe_status, "
-                "reviewer_id, override_verdict, override_reason, reconciled_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                (
-                    tid,
-                    decision_id,
-                    request.stripe_refund_id,
-                    request.actual_stripe_status,
-                    request.reviewer_id,
-                    request.override_verdict,
-                    request.override_reason,
-                    reconciled_at,
-                ),
+                "SELECT record_hash FROM reconciliations WHERE tenant_id = %s AND record_hash IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1",
+                (tid,),
             )
-            created = cur.fetchone()
-            new_id = int(created["id"])
+            tail = cur.fetchone()
+            tail_hash = tail["record_hash"] if tail is not None else genesis
+            if head is None or head["last_record_hash"] != tail_hash:
+                raise LedgerIntegrityError("reconciliation_head does not match chain tail; refusing to append")
+            record = new_reconciliation_record(decision_id, request, actor, prev_hash=head["last_record_hash"])
+            placeholders = ", ".join("%s" for _ in RECONCILIATION_HASHED_COLUMNS)
+            cur.execute(
+                f"INSERT INTO reconciliations (tenant_id, {', '.join(RECONCILIATION_HASHED_COLUMNS)}, record_hash) "
+                f"VALUES (%s, {placeholders}, %s) RETURNING id",
+                (tid, *[record[c] for c in RECONCILIATION_HASHED_COLUMNS], record["record_hash"]),
+            )
+            new_id = int(cur.fetchone()["id"])
+            cur.execute(
+                "UPDATE reconciliation_head SET row_count = row_count + 1, last_record_hash = %s "
+                "WHERE tenant_id = %s",
+                (record["record_hash"], tid),
+            )
         return ReconciliationRecord(
-            id=new_id, decision_id=decision_id, reconciled_at=reconciled_at, **request.model_dump()
+            id=new_id,
+            decision_id=decision_id,
+            reconciled_at=record["reconciled_at"],
+            recorded_by=actor,
+            **request.model_dump(),
         )
 
     def list_reconciliations(
@@ -873,7 +937,7 @@ class PostgresLedger:
         tid = validate_tenant_id(tenant_id)
         sql = (
             "SELECT id, decision_id, stripe_refund_id, actual_stripe_status, reviewer_id, "
-            "override_verdict, override_reason, reconciled_at FROM reconciliations WHERE tenant_id = %s"
+            "override_verdict, override_reason, reconciled_at, recorded_by FROM reconciliations WHERE tenant_id = %s"
         )
         params: list[Any] = [tid]
         if decision_id is not None:
@@ -918,7 +982,6 @@ class PostgresLedger:
 
     def export_tenant_snapshot(self, *, tenant_id: str = "default") -> dict[str, Any]:
         tid = validate_tenant_id(tenant_id)
-        genesis = genesis_hash_for_tenant(tid)
         with self._snapshot_read() as cur:
             cur.execute(
                 f"SELECT id, {', '.join(LEDGER_RECORD_COLUMNS)}, record_hash, created_at "
@@ -931,12 +994,17 @@ class PostgresLedger:
             )
             head = cur.fetchone()
             cur.execute(
-                "SELECT id, decision_id, stripe_refund_id, actual_stripe_status, reviewer_id, "
-                "override_verdict, override_reason, reconciled_at "
+                f"SELECT {', '.join(RECONCILIATION_ROW_COLUMNS)} "
                 "FROM reconciliations WHERE tenant_id = %s ORDER BY id",
                 (tid,),
             )
             recs = cur.fetchall()
+            cur.execute(
+                "SELECT row_count, last_record_hash, legacy_row_count FROM reconciliation_head "
+                "WHERE tenant_id = %s",
+                (tid,),
+            )
+            rec_head = cur.fetchone()
             cur.execute(
                 "SELECT policy_version, policy_json, created_by, created_at "
                 "FROM policies WHERE tenant_id = %s ORDER BY id",
@@ -944,28 +1012,7 @@ class PostgresLedger:
             )
             pols = cur.fetchall()
 
-        verification = verify_chain_rows(rows, head, expected_genesis=genesis)
-        return {
-            "tenant_id": tid,
-            "genesis_hash": genesis,
-            "ledger_head": dict(head) if head is not None else None,
-            "chain_verification": {
-                "valid": verification.valid,
-                "rows_checked": verification.rows_checked,
-                "errors": verification.errors,
-            },
-            "decisions": [dict(r) for r in rows],
-            "reconciliations": [dict(r) for r in recs],
-            "policies": [
-                {
-                    "policy_version": p["policy_version"],
-                    "policy": json.loads(p["policy_json"]),
-                    "created_by": p["created_by"],
-                    "created_at": p["created_at"],
-                }
-                for p in pols
-            ],
-        }
+        return assemble_tenant_snapshot(tid, rows, head, recs, rec_head, pols)
 
     # ------------------------------------------------------------------ #
     def metrics(self, avg_review_minutes: float = 4.0, *, tenant_id: str = "default") -> dict[str, Any]:
@@ -1020,4 +1067,19 @@ class PostgresLedger:
                 (tid,),
             )
             head = cur.fetchone()
-        return verify_chain_rows(rows, head, expected_genesis=genesis_hash_for_tenant(tid))
+            cur.execute(
+                f"SELECT {', '.join(RECONCILIATION_ROW_COLUMNS)} "
+                "FROM reconciliations WHERE tenant_id = %s ORDER BY id",
+                (tid,),
+            )
+            recs = cur.fetchall()
+            cur.execute(
+                "SELECT row_count, last_record_hash, legacy_row_count FROM reconciliation_head "
+                "WHERE tenant_id = %s",
+                (tid,),
+            )
+            rec_head = cur.fetchone()
+        return combine_verifications(
+            verify_chain_rows(rows, head, expected_genesis=genesis_hash_for_tenant(tid)),
+            verify_reconciliation_rows(recs, rec_head, expected_genesis=reconciliation_genesis_hash(tid)),
+        )

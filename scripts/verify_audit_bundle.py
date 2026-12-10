@@ -36,7 +36,8 @@ def main(argv: list[str] | None = None) -> int:
     if result.valid:
         print(
             f"VALID: tenant='{result.tenant_id}' rows_checked={result.rows_checked} "
-            "HMAC-SHA256 signature and hash chain verified."
+            f"reconciliations_checked={result.reconciliations_checked} "
+            "HMAC-SHA256 signature and hash chains verified."
         )
         return 0
 

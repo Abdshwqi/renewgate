@@ -71,6 +71,23 @@ LEDGER_RECORD_COLUMNS: tuple[str, ...] = HASHED_COLUMNS + OPTIONAL_HASHED_COLUMN
 # Rows counted in operational metrics: everything except advisory caller-supplied decisions.
 COUNTED_IN_METRICS_SQL = "(facts_source IS NULL OR facts_source <> 'caller_supplied')"
 
+# Reconciliations (refund results, reviewer overrides) form a second per-tenant chain with
+# its own head. recorded_by is the authenticated actor that wrote the row (an API key id,
+# the master key, or a system component); it is set by the server, never by the caller.
+RECONCILIATION_HASHED_COLUMNS: tuple[str, ...] = (
+    "decision_id",
+    "stripe_refund_id",
+    "actual_stripe_status",
+    "reviewer_id",
+    "override_verdict",
+    "override_reason",
+    "reconciled_at",
+    "recorded_by",
+    "prev_hash",
+)
+RECONCILIATION_ROW_COLUMNS: tuple[str, ...] = ("id", *RECONCILIATION_HASHED_COLUMNS, "record_hash")
+MAX_RECORDED_BY_LEN = 128
+
 
 def record_hash_payload(row: Any) -> dict[str, Any]:
     """The part of a ledger row that its record_hash covers (row: dict or sqlite3.Row)."""
@@ -180,10 +197,21 @@ CREATE TABLE IF NOT EXISTS reconciliations (
     override_verdict     TEXT CHECK (override_verdict IS NULL OR override_verdict IN ('APPROVED','REJECTED')),
     override_reason      TEXT,
     reconciled_at        TEXT NOT NULL,
+    recorded_by          TEXT,
+    prev_hash            TEXT,
+    record_hash          TEXT,
     FOREIGN KEY (tenant_id, decision_id) REFERENCES audit_ledger(tenant_id, decision_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_reconciliations_decision ON reconciliations(tenant_id, decision_id);
+
+-- legacy_row_count: unhashed rows that predate the chain, fixed when the head is created.
+CREATE TABLE IF NOT EXISTS reconciliation_head (
+    tenant_id        TEXT PRIMARY KEY,
+    row_count        INTEGER NOT NULL,
+    last_record_hash TEXT NOT NULL,
+    legacy_row_count INTEGER NOT NULL
+);
 
 CREATE TRIGGER IF NOT EXISTS audit_ledger_no_update BEFORE UPDATE ON audit_ledger
 BEGIN SELECT RAISE(ABORT, 'audit_ledger is append-only'); END;
@@ -227,8 +255,9 @@ class PolicyNotFoundError(KeyError):
 @dataclass
 class ChainVerification:
     valid: bool
-    rows_checked: int
+    rows_checked: int  # decision rows
     errors: list[str] = field(default_factory=list)
+    reconciliations_checked: int = 0
 
     def __bool__(self) -> bool:  # pragma: no cover - convenience
         return self.valid
@@ -272,6 +301,11 @@ def _migrate_legacy_sqlite(conn: sqlite3.Connection) -> None:
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
         if cols and "tenant_id" not in cols:
             conn.execute(f"ALTER TABLE {tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+
+    rec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reconciliations)").fetchall()}
+    for column in ("recorded_by", "prev_hash", "record_hash"):
+        if rec_cols and column not in rec_cols:
+            conn.execute(f"ALTER TABLE reconciliations ADD COLUMN {column} TEXT")
 
     ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_ledger)").fetchall()}
     if ledger_cols and "facts_source" not in ledger_cols:
@@ -327,11 +361,26 @@ class Ledger:
                     "INSERT OR IGNORE INTO ledger_head (tenant_id, row_count, last_record_hash) VALUES ('default', 0, ?)",
                     (GENESIS_HASH,),
                 )
+                self._ensure_reconciliation_heads_in_txn(conn)
                 self._verify_and_rotate_secrets_in_txn(conn)
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+
+    def _ensure_reconciliation_heads_in_txn(self, conn: sqlite3.Connection) -> None:
+        """Give every tenant a reconciliation chain head (also upgrades older databases)."""
+        for row in conn.execute("SELECT tenant_id FROM tenants").fetchall():
+            tid = row["tenant_id"]
+            if conn.execute("SELECT 1 FROM reconciliation_head WHERE tenant_id = ?", (tid,)).fetchone() is None:
+                legacy = conn.execute(
+                    "SELECT COUNT(*) FROM reconciliations WHERE tenant_id = ? AND record_hash IS NULL", (tid,)
+                ).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO reconciliation_head (tenant_id, row_count, last_record_hash, legacy_row_count) "
+                    "VALUES (?, 0, ?, ?)",
+                    (tid, reconciliation_genesis_hash(tid), int(legacy)),
+                )
 
     def _verify_and_rotate_secrets_in_txn(self, conn: sqlite3.Connection) -> int:
         rows = conn.execute(
@@ -461,6 +510,11 @@ class Ledger:
             conn.execute(
                 "INSERT INTO ledger_head (tenant_id, row_count, last_record_hash) VALUES (?, 0, ?)",
                 (tid, genesis_hash_for_tenant(tid)),
+            )
+            conn.execute(
+                "INSERT INTO reconciliation_head (tenant_id, row_count, last_record_hash, legacy_row_count) "
+                "VALUES (?, 0, ?, 0)",
+                (tid, reconciliation_genesis_hash(tid)),
             )
             self._seed_policy_in_txn(conn, tid, initial_policy)
         return self.get_tenant(tid)
@@ -889,8 +943,16 @@ class Ledger:
         request: ReconciliationRequest,
         *,
         tenant_id: str = "default",
+        recorded_by: str,
     ) -> ReconciliationRecord:
+        """Append to ``tenant_id``'s reconciliation chain.
+
+        ``recorded_by`` is the authenticated actor writing the row; callers pass the
+        principal's id (or a system component name), never a value from the request body.
+        """
         tid = validate_tenant_id(tenant_id)
+        actor = validate_recorded_by(recorded_by)
+        genesis = reconciliation_genesis_hash(tid)
         with self._write_txn() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM audit_ledger WHERE tenant_id = ? AND decision_id = ?",
@@ -898,24 +960,34 @@ class Ledger:
             ).fetchone()
             if exists is None:
                 raise DecisionNotFoundError(decision_id)
-            reconciled_at = _utc_now_iso()
+            head = conn.execute(
+                "SELECT row_count, last_record_hash FROM reconciliation_head WHERE tenant_id = ?", (tid,)
+            ).fetchone()
+            tail = conn.execute(
+                "SELECT record_hash FROM reconciliations WHERE tenant_id = ? AND record_hash IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            tail_hash = tail["record_hash"] if tail is not None else genesis
+            if head is None or head["last_record_hash"] != tail_hash:
+                raise LedgerIntegrityError("reconciliation_head does not match chain tail; refusing to append")
+            record = new_reconciliation_record(decision_id, request, actor, prev_hash=head["last_record_hash"])
             cursor = conn.execute(
-                "INSERT INTO reconciliations (tenant_id, decision_id, stripe_refund_id, actual_stripe_status, "
-                "reviewer_id, override_verdict, override_reason, reconciled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    tid,
-                    decision_id,
-                    request.stripe_refund_id,
-                    request.actual_stripe_status,
-                    request.reviewer_id,
-                    request.override_verdict,
-                    request.override_reason,
-                    reconciled_at,
-                ),
+                f"INSERT INTO reconciliations (tenant_id, {', '.join(RECONCILIATION_HASHED_COLUMNS)}, record_hash) "
+                f"VALUES (?, {', '.join('?' for _ in RECONCILIATION_HASHED_COLUMNS)}, ?)",
+                (tid, *[record[c] for c in RECONCILIATION_HASHED_COLUMNS], record["record_hash"]),
+            )
+            conn.execute(
+                "UPDATE reconciliation_head SET row_count = row_count + 1, last_record_hash = ? WHERE tenant_id = ?",
+                (record["record_hash"], tid),
             )
             new_id = int(cursor.lastrowid)
         return ReconciliationRecord(
-            id=new_id, decision_id=decision_id, reconciled_at=reconciled_at, **request.model_dump()
+            id=new_id,
+            decision_id=decision_id,
+            reconciled_at=record["reconciled_at"],
+            recorded_by=actor,
+            **request.model_dump(),
         )
 
     def list_reconciliations(
@@ -924,7 +996,7 @@ class Ledger:
         tid = validate_tenant_id(tenant_id)
         sql = (
             "SELECT id, decision_id, stripe_refund_id, actual_stripe_status, reviewer_id, "
-            "override_verdict, override_reason, reconciled_at FROM reconciliations WHERE tenant_id = ?"
+            "override_verdict, override_reason, reconciled_at, recorded_by FROM reconciliations WHERE tenant_id = ?"
         )
         params: list[Any] = [tid]
         if decision_id is not None:
@@ -968,7 +1040,6 @@ class Ledger:
     def export_tenant_snapshot(self, *, tenant_id: str = "default") -> dict[str, Any]:
         """Consistent snapshot of a tenant's chain, reconciliations, and policies for signed audit export."""
         tid = validate_tenant_id(tenant_id)
-        genesis = genesis_hash_for_tenant(tid)
         with self._connect() as conn:
             conn.execute("BEGIN")
             try:
@@ -981,11 +1052,15 @@ class Ledger:
                     "SELECT row_count, last_record_hash FROM ledger_head WHERE tenant_id = ?", (tid,)
                 ).fetchone()
                 recs = conn.execute(
-                    "SELECT id, decision_id, stripe_refund_id, actual_stripe_status, reviewer_id, "
-                    "override_verdict, override_reason, reconciled_at "
+                    f"SELECT {', '.join(RECONCILIATION_ROW_COLUMNS)} "
                     "FROM reconciliations WHERE tenant_id = ? ORDER BY id",
                     (tid,),
                 ).fetchall()
+                rec_head = conn.execute(
+                    "SELECT row_count, last_record_hash, legacy_row_count FROM reconciliation_head "
+                    "WHERE tenant_id = ?",
+                    (tid,),
+                ).fetchone()
                 pols = conn.execute(
                     "SELECT policy_version, policy_json, created_by, created_at "
                     "FROM policies WHERE tenant_id = ? ORDER BY id",
@@ -994,28 +1069,7 @@ class Ledger:
             finally:
                 conn.execute("COMMIT")
 
-        verification = verify_chain_rows(rows, head, expected_genesis=genesis)
-        return {
-            "tenant_id": tid,
-            "genesis_hash": genesis,
-            "ledger_head": dict(head) if head is not None else None,
-            "chain_verification": {
-                "valid": verification.valid,
-                "rows_checked": verification.rows_checked,
-                "errors": verification.errors,
-            },
-            "decisions": [dict(r) for r in rows],
-            "reconciliations": [dict(r) for r in recs],
-            "policies": [
-                {
-                    "policy_version": p["policy_version"],
-                    "policy": json.loads(p["policy_json"]),
-                    "created_by": p["created_by"],
-                    "created_at": p["created_at"],
-                }
-                for p in pols
-            ],
-        }
+        return assemble_tenant_snapshot(tid, rows, head, recs, rec_head, pols)
 
     # ------------------------------------------------------------------ #
     def metrics(self, avg_review_minutes: float = 4.0, *, tenant_id: str = "default") -> dict[str, Any]:
@@ -1078,10 +1132,23 @@ class Ledger:
                 head = conn.execute(
                     "SELECT row_count, last_record_hash FROM ledger_head WHERE tenant_id = ?", (tid,)
                 ).fetchone()
+                recs = conn.execute(
+                    f"SELECT {', '.join(RECONCILIATION_ROW_COLUMNS)} "
+                    "FROM reconciliations WHERE tenant_id = ? ORDER BY id",
+                    (tid,),
+                ).fetchall()
+                rec_head = conn.execute(
+                    "SELECT row_count, last_record_hash, legacy_row_count FROM reconciliation_head "
+                    "WHERE tenant_id = ?",
+                    (tid,),
+                ).fetchone()
             finally:
                 conn.execute("COMMIT")
 
-        return verify_chain_rows(rows, head, expected_genesis=genesis_hash_for_tenant(tid))
+        return combine_verifications(
+            verify_chain_rows(rows, head, expected_genesis=genesis_hash_for_tenant(tid)),
+            verify_reconciliation_rows(recs, rec_head, expected_genesis=reconciliation_genesis_hash(tid)),
+        )
 
 
 def validate_facts_source(value: str) -> str:
@@ -1152,6 +1219,139 @@ def verify_chain_rows(
             errors.append("ledger_head last_record_hash does not match chain tail — tail tampering")
 
     return ChainVerification(valid=not errors, rows_checked=len(rows), errors=errors)
+
+
+def reconciliation_genesis_hash(tenant_id: str) -> str:
+    """Root of a tenant's reconciliation chain; distinct from the decision chain's root."""
+    tid = validate_tenant_id(tenant_id)
+    return hashlib.sha256(f"renewgate:reconciliation-genesis:{tid}".encode("utf-8")).hexdigest()
+
+
+def validate_recorded_by(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > MAX_RECORDED_BY_LEN:
+        raise ValueError(f"recorded_by must be a non-empty actor id of at most {MAX_RECORDED_BY_LEN} characters")
+    return value.strip()
+
+
+def new_reconciliation_record(
+    decision_id: str, request: ReconciliationRequest, recorded_by: str, *, prev_hash: str
+) -> dict[str, Any]:
+    """Build the next reconciliation row, including its record_hash."""
+    record: dict[str, Any] = {
+        "decision_id": decision_id,
+        "stripe_refund_id": request.stripe_refund_id,
+        "actual_stripe_status": request.actual_stripe_status,
+        "reviewer_id": request.reviewer_id,
+        "override_verdict": request.override_verdict,
+        "override_reason": request.override_reason,
+        "reconciled_at": _utc_now_iso(),
+        "recorded_by": recorded_by,
+        "prev_hash": prev_hash,
+    }
+    record["record_hash"] = compute_record_hash(
+        prev_hash, {c: record[c] for c in RECONCILIATION_HASHED_COLUMNS}
+    )
+    return record
+
+
+def verify_reconciliation_rows(
+    rows: list[Any],
+    head: Any,
+    *,
+    expected_genesis: str,
+) -> ChainVerification:
+    """Verify a tenant's reconciliation chain (rows in id order; dicts or sqlite3.Row).
+
+    Rows written before the chain existed have no hashes. They must all come first, and
+    their number must equal the head's legacy_row_count, fixed when the head was created.
+    """
+    errors: list[str] = []
+    expected_prev = expected_genesis
+    hashed = 0
+    legacy = 0
+    for row in rows:
+        if row["record_hash"] is None:
+            if hashed:
+                errors.append(
+                    f"reconciliation id={row['id']}: unhashed row after the chain started — forged insertion"
+                )
+            else:
+                legacy += 1
+            continue
+        hashed += 1
+        if row["prev_hash"] != expected_prev:
+            errors.append(
+                f"reconciliation id={row['id']}: prev_hash link broken — deletion, reordering or insertion"
+            )
+        payload = {c: row[c] for c in RECONCILIATION_HASHED_COLUMNS}
+        if compute_record_hash(row["prev_hash"], payload) != row["record_hash"]:
+            errors.append(
+                f"reconciliation id={row['id']}: record_hash mismatch — row content modified or forged"
+            )
+        expected_prev = row["record_hash"]
+
+    if head is None:
+        errors.append("reconciliation_head missing")
+    else:
+        if head["legacy_row_count"] != legacy:
+            errors.append(
+                f"reconciliation_head legacy_row_count={head['legacy_row_count']} but {legacy} unhashed rows "
+                "precede the chain — forged or deleted pre-chain rows"
+            )
+        if head["row_count"] != hashed:
+            errors.append(
+                f"reconciliation_head row_count={head['row_count']} but the chain has {hashed} rows "
+                "— tail deletion or forged insertion"
+            )
+        if head["last_record_hash"] != expected_prev:
+            errors.append("reconciliation_head last_record_hash does not match chain tail — tail tampering")
+
+    return ChainVerification(valid=not errors, rows_checked=hashed + legacy, errors=errors)
+
+
+def combine_verifications(decisions: ChainVerification, reconciliations: ChainVerification) -> ChainVerification:
+    return ChainVerification(
+        valid=decisions.valid and reconciliations.valid,
+        rows_checked=decisions.rows_checked,
+        errors=[*decisions.errors, *reconciliations.errors],
+        reconciliations_checked=reconciliations.rows_checked,
+    )
+
+
+def assemble_tenant_snapshot(
+    tid: str, rows: list[Any], head: Any, recs: list[Any], rec_head: Any, pols: list[Any]
+) -> dict[str, Any]:
+    """Shared by both backends: the tenant snapshot that a signed audit bundle is built from."""
+    genesis = genesis_hash_for_tenant(tid)
+    rec_genesis = reconciliation_genesis_hash(tid)
+    verification = combine_verifications(
+        verify_chain_rows(rows, head, expected_genesis=genesis),
+        verify_reconciliation_rows(recs, rec_head, expected_genesis=rec_genesis),
+    )
+    return {
+        "tenant_id": tid,
+        "genesis_hash": genesis,
+        "ledger_head": dict(head) if head is not None else None,
+        "reconciliation_genesis_hash": rec_genesis,
+        "reconciliation_head": dict(rec_head) if rec_head is not None else None,
+        "chain_verification": {
+            "valid": verification.valid,
+            "rows_checked": verification.rows_checked,
+            "reconciliations_checked": verification.reconciliations_checked,
+            "errors": verification.errors,
+        },
+        "decisions": [dict(r) for r in rows],
+        "reconciliations": [dict(r) for r in recs],
+        "policies": [
+            {
+                "policy_version": p["policy_version"],
+                "policy": json.loads(p["policy_json"]),
+                "created_by": p["created_by"],
+                "created_at": p["created_at"],
+            }
+            for p in pols
+        ],
+    }
 
 
 def _split_sql(script: str) -> list[str]:

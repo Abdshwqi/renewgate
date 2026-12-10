@@ -187,15 +187,21 @@ def test_postgres_ledger_reconciliations_metrics_and_listing(pg_harness, policy)
     rec1 = pg_ledger.add_reconciliation(
         v_ok.decision_id,
         ReconciliationRequest(stripe_refund_id="re_pg_1", actual_stripe_status="succeeded"),
+        recorded_by="stripe_webhook",
     )
     assert rec1.stripe_refund_id == "re_pg_1"
+    assert rec1.recorded_by == "stripe_webhook"
 
     pg_ledger.add_reconciliation(
         v_esc.decision_id,
         ReconciliationRequest(reviewer_id="lead_1", override_verdict="APPROVED", override_reason="verified logs"),
+        recorded_by="key_reviewer_1",
     )
     assert len(pg_ledger.list_reconciliations(v_ok.decision_id)) == 1
-    assert len(pg_ledger.list_reconciliations()) == 2
+    assert [r.recorded_by for r in pg_ledger.list_reconciliations()] == ["stripe_webhook", "key_reviewer_1"]
+    chain = pg_ledger.verify_hash_chain()
+    assert chain.valid, chain.errors
+    assert chain.reconciliations_checked == 2
 
     escalated_list = pg_ledger.list_decisions(verdict="ESCALATE_TO_HUMAN")
     assert [d["ticket_id"] for d in escalated_list] == ["tkt_pg_esc"]
@@ -256,6 +262,29 @@ def test_postgres_ledger_multi_worker_concurrency(pg_harness, policy):
     check = w2.verify_hash_chain()
     assert check.valid, check.errors
     assert check.rows_checked == 20
+
+
+def test_postgres_reconciliation_chain_under_concurrent_writers(pg_harness, policy):
+    _pg1, _backing, _recorded_sql, connect_fn = pg_harness
+    w1 = PostgresLedger("postgresql://renewgate:secret@localhost:5432/renewgate", connect_fn=connect_fn)
+    w2 = PostgresLedger("postgresql://renewgate:secret@localhost:5432/renewgate", connect_fn=connect_fn)
+    ei = to_engine_input(make_request(ticket_id="tkt_pg_rec_race"))
+    decision, _ = w1.record_decision(ei, evaluate(ei, policy))
+
+    def write(idx: int):
+        target = w1 if idx % 2 == 0 else w2
+        return target.add_reconciliation(
+            decision.decision_id,
+            ReconciliationRequest(stripe_refund_id=f"re_race_{idx}", actual_stripe_status="pending"),
+            recorded_by="stripe_webhook",
+        )
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        list(pool.map(write, range(30)))
+
+    check = w2.verify_hash_chain()
+    assert check.valid, check.errors
+    assert check.reconciliations_checked == 30
 
 
 def test_open_ledger_and_settings_validation(tmp_path: Path):

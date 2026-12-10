@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Callable
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from app.config import ConfigurationError, Settings
@@ -78,6 +79,9 @@ REFUND_WEBHOOK_EVENTS: frozenset[str] = frozenset(
 # A caller-supplied requested_at may run slightly ahead of server time (clock skew) but never more.
 MAX_REQUESTED_AT_FUTURE_SKEW = timedelta(minutes=5)
 DECISION_ONLY_HEADER = "X-RenewGate-Execution"
+# recorded_by values for reconciliations the server writes itself.
+STRIPE_WEBHOOK_ACTOR = "stripe_webhook"
+STRIPE_EXECUTION_ACTOR_PREFIX = "stripe_execution:"  # + the actor whose request triggered it
 # All API keys of one tenant together may use this many times the per-key rate limit.
 TENANT_RATE_LIMIT_MULTIPLIER = 4
 
@@ -199,6 +203,11 @@ def create_app(
     app.state.stripe_gateway = default_gateway
     app.state.rate_limiter = rate_limiter
     app.state.tenant_rate_limiter = tenant_rate_limiter
+
+    @app.exception_handler(LedgerIntegrityError)
+    async def _ledger_integrity_failure(_request: Request, exc: LedgerIntegrityError) -> JSONResponse:
+        # A chain head that no longer matches its tail: refuse to append anywhere, visibly.
+        return JSONResponse(status_code=503, content={"detail": f"ledger integrity failure: {exc}"})
 
     def _enforce_rate_limit(limiter: SlidingWindowRateLimiter, bucket: str, label: str) -> None:
         allowed, retry_after = limiter.allow(bucket)
@@ -427,9 +436,15 @@ def create_app(
         *,
         tenant_id: str,
         runtime: dict[str, Any],
+        requested_by: str,
     ) -> ReconciliationRecord | None:
-        """Shadow/live execution. Only call this for build_verified_request() decisions."""
+        """Shadow/live execution. Only call this for build_verified_request() decisions.
+
+        ``requested_by`` is the authenticated actor whose request triggered execution; it is
+        recorded on the resulting reconciliation.
+        """
         mode = runtime["execution_mode"]
+        execution_actor = f"{STRIPE_EXECUTION_ACTOR_PREFIX}{requested_by}"
         if mode == "decision_only" or stored.verdict != "AUTO_APPROVE":
             return None
         if mode == "live" and not settings.require_auth:
@@ -448,6 +463,7 @@ def create_app(
                 stored.decision_id,
                 ReconciliationRequest(actual_stripe_status="not_executed"),
                 tenant_id=tenant_id,
+                recorded_by=execution_actor,
             )
 
         # mode == "live"
@@ -483,6 +499,7 @@ def create_app(
                 actual_stripe_status=refund_res.actual_stripe_status,
             ),
             tenant_id=tenant_id,
+            recorded_by=execution_actor,
         )
 
     # ------------------------------------------------------------------ #
@@ -692,7 +709,9 @@ def create_app(
         except LedgerIntegrityError as exc:
             raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
 
-        reconciliation = apply_execution_mode(engine_input, stored, tenant_id=tid, runtime=runtime)
+        reconciliation = apply_execution_mode(
+            engine_input, stored, tenant_id=tid, runtime=runtime, requested_by=principal.actor_id
+        )
         return StripeEvaluationResponse(
             verdict=stored,
             execution_mode=runtime["execution_mode"],
@@ -779,6 +798,7 @@ def create_app(
                     actual_stripe_status=status_norm,  # type: ignore[arg-type]
                 ),
                 tenant_id=tid,
+                recorded_by=STRIPE_WEBHOOK_ACTOR,
             )
             reconciled_ids.append(rec.id)
 
@@ -826,7 +846,12 @@ def create_app(
     ) -> ReconciliationRecord:
         ensure_tenant_registered(principal.tenant_id)
         try:
-            return ledger.add_reconciliation(decision_id, request, tenant_id=principal.tenant_id)
+            # recorded_by comes from the authenticated key; reviewer_id is only the caller's label.
+            return ledger.add_reconciliation(
+                decision_id, request, tenant_id=principal.tenant_id, recorded_by=principal.actor_id
+            )
+        except LedgerIntegrityError as exc:
+            raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
         except DecisionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=f"unknown decision_id: {decision_id}") from exc
 
@@ -909,6 +934,7 @@ def create_app(
             "tenant_id": principal.tenant_id,
             "valid": result.valid,
             "rows_checked": result.rows_checked,
+            "reconciliations_checked": result.reconciliations_checked,
             "errors": result.errors,
         }
 
@@ -993,7 +1019,11 @@ def create_app(
             raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
 
         reconciliation = (
-            apply_execution_mode(engine_input, stored, tenant_id=tid, runtime=runtime) if facts_verified else None
+            apply_execution_mode(
+                engine_input, stored, tenant_id=tid, runtime=runtime, requested_by=principal.actor_id
+            )
+            if facts_verified
+            else None
         )
         return build_helpdesk_response(
             provider=request.provider,
