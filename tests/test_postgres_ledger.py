@@ -420,3 +420,22 @@ def test_live_postgres_instance(policy):
     principal = live_pg.authenticate_api_key(issued.raw_api_key)
     assert principal is not None and principal.tenant_id == tid and principal.role == "telemetry"
     assert live_pg.verify_hash_chain(tenant_id=tid).valid
+
+    # 3. Default tenant from the environment: whichever change came last wins across restarts.
+    #    Values are unique per run, so the check holds on a database reused between runs.
+    run = os.getpid()
+    env = {"execution_mode": "shadow", "stripe_api_key": f"sk_test_env_{run}", "stripe_webhook_secret": None}
+    live_pg.configure_default_tenant(**env, seed_policy=policy)
+    assert live_pg.get_tenant_runtime_secrets("default")["stripe_api_key"] == f"sk_test_env_{run}"
+    live_pg.update_tenant("default", TenantUpdateRequest(execution_mode="decision_only"))
+
+    restarted = PostgresLedger(url, secret_box=box)  # a new worker reads the recorded fingerprints
+    restarted.configure_default_tenant(**env, seed_policy=policy)
+    after_restart = restarted.get_tenant_runtime_secrets("default")
+    assert after_restart["execution_mode"] == "decision_only"  # the PATCH survived
+    assert after_restart["stripe_api_key"] == f"sk_test_env_{run}"
+
+    restarted.configure_default_tenant(**{**env, "stripe_api_key": f"sk_test_env2_{run}"}, seed_policy=policy)
+    assert restarted.get_tenant_runtime_secrets("default")["stripe_api_key"] == f"sk_test_env2_{run}"
+    restarted.configure_default_tenant(**{**env, "stripe_api_key": None}, seed_policy=policy)
+    assert restarted.get_tenant_runtime_secrets("default")["stripe_api_key"] is None
