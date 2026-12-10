@@ -22,11 +22,15 @@ from engine.models import (
     Verdict,
 )
 
+# Stripe's billing_reason for the invoice of a subscription renewing into a new period.
+RENEWAL_BILLING_REASON = "subscription_cycle"
+
 # Canonical rule order (also the order of ``rule_results``).
 RULE_ORDER: tuple[str, ...] = (
     "OPEN_DISPUTE_DETECTED",
     "TIMESTAMP_ANOMALY",
     "CURRENCY_MISMATCH",
+    "NOT_A_RENEWAL_INVOICE",
     "RENEWAL_WINDOW_EXCEEDED",
     "PRIOR_REFUND_IN_CYCLE",
     "USAGE_TIMESTAMP_ANOMALY",
@@ -40,6 +44,7 @@ RULE_EFFECTS: dict[str, RuleEffect] = {
     "OPEN_DISPUTE_DETECTED": "ESCALATE_TO_HUMAN",
     "TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",
     "CURRENCY_MISMATCH": "ESCALATE_TO_HUMAN",
+    "NOT_A_RENEWAL_INVOICE": "ESCALATE_TO_HUMAN",
     "RENEWAL_WINDOW_EXCEEDED": "AUTO_DENY",
     "PRIOR_REFUND_IN_CYCLE": "AUTO_DENY",
     "USAGE_TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",
@@ -49,7 +54,9 @@ RULE_EFFECTS: dict[str, RuleEffect] = {
     "POST_RENEWAL_USAGE_EXCEEDED": "AUTO_DENY",
 }
 
-TIER1_ESCALATE = frozenset({"OPEN_DISPUTE_DETECTED", "TIMESTAMP_ANOMALY", "CURRENCY_MISMATCH"})
+TIER1_ESCALATE = frozenset(
+    {"OPEN_DISPUTE_DETECTED", "TIMESTAMP_ANOMALY", "CURRENCY_MISMATCH", "NOT_A_RENEWAL_INVOICE"}
+)
 TIER2_DENY = frozenset({"RENEWAL_WINDOW_EXCEEDED", "PRIOR_REFUND_IN_CYCLE"})
 TIER3_ESCALATE = frozenset(
     {
@@ -90,6 +97,17 @@ def _currency_mismatch(r: EngineInput, p: PolicyConfig) -> str | None:
     if not p.is_currency_allowed(r.currency):
         allowed = ", ".join(f"'{c}'" for c in p.allowed_currencies)
         return f"Currency '{r.currency}' is not in allowed currencies ({allowed}); manual review required."
+    return None
+
+
+def _not_a_renewal_invoice(r: EngineInput, p: PolicyConfig) -> str | None:
+    # Out of scope rather than a deny: first invoices, plan-change prorations and manual
+    # invoices go to a human, whatever the other rules say.
+    if r.billing_reason is not None and r.billing_reason != RENEWAL_BILLING_REASON:
+        return (
+            f"Stripe invoice billing_reason is '{r.billing_reason}', not '{RENEWAL_BILLING_REASON}'; "
+            "only subscription renewal invoices are decided automatically."
+        )
     return None
 
 
@@ -157,6 +175,7 @@ RULE_CHECKS: dict[str, _Check] = {
     "OPEN_DISPUTE_DETECTED": _open_dispute,
     "TIMESTAMP_ANOMALY": _timestamp_anomaly,
     "CURRENCY_MISMATCH": _currency_mismatch,
+    "NOT_A_RENEWAL_INVOICE": _not_a_renewal_invoice,
     "RENEWAL_WINDOW_EXCEEDED": _renewal_window,
     "PRIOR_REFUND_IN_CYCLE": _prior_refund_in_cycle,
     "USAGE_TIMESTAMP_ANOMALY": _usage_timestamp_anomaly,
@@ -171,15 +190,26 @@ def to_engine_input(
     request: RefundEvaluationRequest | EngineInput,
     *,
     unverified_delayed_request: bool = False,
+    billing_reason: str | None = None,
 ) -> EngineInput:
-    """Promote a validated boundary DTO to the strict layer-2 engine model."""
+    """Promote a validated boundary DTO to the strict layer-2 engine model.
+
+    The keyword arguments are server-verified facts; only the Stripe-verified path passes them.
+    """
     if isinstance(request, EngineInput):
-        if unverified_delayed_request and not request.unverified_delayed_request:
-            return request.model_copy(update={"unverified_delayed_request": True})
-        return request
+        server_facts: dict[str, object] = {}
+        if unverified_delayed_request:
+            server_facts["unverified_delayed_request"] = True
+        if billing_reason is not None:
+            server_facts["billing_reason"] = billing_reason
+        if not server_facts:
+            return request
+        return EngineInput.model_validate({**request.model_dump(mode="python"), **server_facts})
     if isinstance(request, RefundEvaluationRequest):
         return EngineInput.from_request(
-            request, unverified_delayed_request=unverified_delayed_request
+            request,
+            unverified_delayed_request=unverified_delayed_request,
+            billing_reason=billing_reason,
         )
     raise TypeError("evaluate() requires a RefundEvaluationRequest or EngineInput")
 

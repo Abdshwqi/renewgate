@@ -31,6 +31,8 @@ OPEN_DISPUTE_STATUSES: frozenset[str] = frozenset(
 ACTIVE_REFUND_STATUSES: frozenset[str] = frozenset({"pending", "requires_action", "succeeded"})
 VALID_STRIPE_STATUSES: frozenset[str] = frozenset(get_args(StripeRefundStatus))
 MAX_CHARGE_PAGES = 5
+# Reported when a Stripe invoice carries no billing_reason; never treated as a renewal.
+BILLING_REASON_NOT_REPORTED = "not_reported"
 
 
 class StripeGatewayError(RuntimeError):
@@ -55,6 +57,9 @@ class StripeBillingContext(BaseModel):
     prior_refund_in_cycle: bool
     prior_refunds_last_12m: int = Field(ge=0)
     has_open_dispute: bool
+    # The invoice's Stripe billing_reason, or BILLING_REASON_NOT_REPORTED. Required, so no
+    # gateway can leave the renewal check out by omission.
+    billing_reason: str = Field(min_length=1)
     detected_plan_tier: str | None = None
 
 
@@ -97,6 +102,13 @@ def _unix_to_utc(ts: Any, field_name: str) -> datetime:
     if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0:
         raise StripeGatewayError(f"Stripe timestamp '{field_name}' is missing or invalid: {ts!r}")
     return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+
+def _billing_reason(invoice: dict[str, Any]) -> str:
+    raw = invoice.get("billing_reason")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return BILLING_REASON_NOT_REPORTED
 
 
 def _detect_plan_tier_from_invoice(invoice: dict[str, Any]) -> str | None:
@@ -220,6 +232,13 @@ class HttpStripeGateway:
             resolved_invoice_id = _require_non_empty_str(charge, "invoice", "charge")
             invoice = self._request("GET", f"/v1/invoices/{resolved_invoice_id}")
 
+        # The charge must be this invoice's own payment: a caller cannot pair a renewal
+        # invoice with an unrelated charge, even when the invoice omits its `charge` field.
+        if charge.get("invoice") != resolved_invoice_id:
+            raise StripeGatewayError(
+                f"Stripe charge '{resolved_charge_id}' does not belong to invoice '{resolved_invoice_id}'"
+            )
+
         # Verify paid state (fail-closed)
         invoice_paid = invoice.get("paid") is True or invoice.get("status") == "paid"
         charge_paid = charge.get("paid") is True and charge.get("status") in (None, "succeeded")
@@ -227,6 +246,11 @@ class HttpStripeGateway:
             raise StripeGatewayError("Stripe invoice/charge is not in a paid succeeded state")
 
         customer_id = _require_non_empty_str(charge, "customer", "charge")
+        invoice_customer = _require_non_empty_str(invoice, "customer", "invoice")
+        if invoice_customer != customer_id:
+            raise StripeGatewayError(
+                f"Stripe charge customer '{customer_id}' does not match invoice customer '{invoice_customer}'"
+            )
         currency = _require_non_empty_str(charge, "currency", "charge").lower()
 
         raw_amount = charge.get("amount")
@@ -313,6 +337,7 @@ class HttpStripeGateway:
             prior_refund_in_cycle=prior_in_cycle,
             prior_refunds_last_12m=prior_refunds_12m,
             has_open_dispute=has_open_dispute,
+            billing_reason=_billing_reason(invoice),
             detected_plan_tier=_detect_plan_tier_from_invoice(invoice),
         )
 

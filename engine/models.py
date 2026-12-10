@@ -212,6 +212,9 @@ class EngineInput(BaseModel):
     has_open_dispute: bool
     plan_tier: str | None = Field(default=None, min_length=1)
     unverified_delayed_request: bool = False
+    # Stripe invoice billing_reason. Only the server sets it, on the Stripe-verified path;
+    # None means it was not checked (caller-supplied, advisory facts).
+    billing_reason: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _require_utc(self) -> "EngineInput":
@@ -231,9 +234,11 @@ class EngineInput(BaseModel):
         request: RefundEvaluationRequest,
         *,
         unverified_delayed_request: bool = False,
+        billing_reason: str | None = None,
     ) -> "EngineInput":
         data = request.model_dump(mode="python", include=set(ENGINE_INPUT_FIELDS))
         data["unverified_delayed_request"] = unverified_delayed_request
+        data["billing_reason"] = billing_reason
         return cls.model_validate(data)
 
 

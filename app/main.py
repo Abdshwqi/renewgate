@@ -416,7 +416,10 @@ def create_app(
             plan_tier=billing.detected_plan_tier,
         )
         resolved = resolve_stored_usage(request, tenant_id)
-        return evaluator.to_engine_input(resolved, unverified_delayed_request=delayed), billing
+        engine_input = evaluator.to_engine_input(
+            resolved, unverified_delayed_request=delayed, billing_reason=billing.billing_reason
+        )
+        return engine_input, billing
 
     def apply_execution_mode(
         engine_input: EngineInput,

@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import pytest
 
-from engine.evaluator import RULE_ORDER, evaluate, select_verdict
+from engine.evaluator import RULE_ORDER, evaluate, select_verdict, to_engine_input
 from engine.models import PolicyConfig
 from tests.conftest import PAID_AT, iso, make_request
 
@@ -27,7 +27,7 @@ def test_clean_request_auto_approves(policy):
 def test_all_rules_always_evaluated_in_canonical_order(policy):
     v = evaluate(make_request(has_open_dispute=True), policy)
     assert [r.rule_code for r in v.rule_results] == list(RULE_ORDER)
-    assert len(v.rule_results) == 10
+    assert len(v.rule_results) == 11
     for r in v.rule_results:
         assert (r.reason is not None) == r.triggered
 
@@ -39,6 +39,7 @@ def test_rule_effects(policy):
         "OPEN_DISPUTE_DETECTED": "ESCALATE_TO_HUMAN",
         "TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",
         "CURRENCY_MISMATCH": "ESCALATE_TO_HUMAN",
+        "NOT_A_RENEWAL_INVOICE": "ESCALATE_TO_HUMAN",
         "RENEWAL_WINDOW_EXCEEDED": "AUTO_DENY",
         "PRIOR_REFUND_IN_CYCLE": "AUTO_DENY",
         "USAGE_TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",
@@ -278,3 +279,40 @@ def test_decision_id_depends_on_policy_version_and_payload(policy):
     assert evaluate(make_request(), PolicyConfig(policy_version="v2.0.0")).decision_id != base
     assert evaluate(make_request(amount_cents=2901), policy).decision_id != base
     assert evaluate(make_request(ticket_id="tkt_other"), policy).decision_id != base
+
+
+# --------------------------------------------------------------------------- #
+# NOT_A_RENEWAL_INVOICE: billing_reason is set only on the Stripe-verified path
+# --------------------------------------------------------------------------- #
+def _with_billing_reason(billing_reason: str, **overrides):
+    return to_engine_input(make_request(**overrides), billing_reason=billing_reason)
+
+
+def test_renewal_invoice_passes_and_unchecked_requests_are_unaffected(policy):
+    assert evaluate(_with_billing_reason("subscription_cycle"), policy).verdict == "AUTO_APPROVE"
+    assert evaluate(make_request(), policy).verdict == "AUTO_APPROVE"  # advisory: not checked
+
+
+@pytest.mark.parametrize("reason", ["subscription_create", "subscription_update", "manual", "not_reported"])
+def test_non_renewal_invoice_escalates(policy, reason):
+    v = evaluate(_with_billing_reason(reason), policy)
+    assert triggered(v) == {"NOT_A_RENEWAL_INVOICE"}
+    assert v.verdict == "ESCALATE_TO_HUMAN"
+    assert reason in next(r.reason for r in v.rule_results if r.triggered)
+
+
+def test_non_renewal_invoice_outranks_deny_rules(policy):
+    # Out of scope beats a Tier-2 deny: a human decides, not the renewal policy.
+    v = evaluate(_with_billing_reason("subscription_update", prior_refund_in_cycle=True), policy)
+    assert triggered(v) == {"NOT_A_RENEWAL_INVOICE", "PRIOR_REFUND_IN_CYCLE"}
+    assert v.verdict == "ESCALATE_TO_HUMAN"
+
+
+def test_billing_reason_is_part_of_the_decision_id(policy):
+    # A verdict recorded before the renewal check can never be replayed for a checked request.
+    ids = {
+        evaluate(make_request(), policy).decision_id,
+        evaluate(_with_billing_reason("subscription_cycle"), policy).decision_id,
+        evaluate(_with_billing_reason("subscription_update"), policy).decision_id,
+    }
+    assert len(ids) == 3

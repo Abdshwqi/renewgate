@@ -32,6 +32,7 @@ class MockStripeServer:
                 "id": "in_clean_1",
                 "customer": "cus_stripe_1",
                 "charge": "ch_clean_1",
+                "billing_reason": "subscription_cycle",
                 "paid": True,
                 "status": "paid",
                 "status_transitions": {"paid_at": self.paid_unix},
@@ -499,4 +500,52 @@ def test_stripe_requested_at_cannot_be_backdated_into_the_window(tmp_path: Path)
             json=_stripe_eval_payload(ticket_id="tkt_recent", requested_at=iso(now - timedelta(minutes=5))),
         )
         assert recent.status_code == 200, recent.text
+        assert server.executed_refunds == []
+
+
+# --------------------------------------------------------------------------- #
+# Only this invoice's own renewal payment is decided automatically
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("billing_reason", ["subscription_create", "subscription_update", "manual", None])
+def test_stripe_non_renewal_invoice_escalates_and_never_executes(tmp_path: Path, billing_reason):
+    server = MockStripeServer()
+    if billing_reason is None:
+        del server.invoices["in_clean_1"]["billing_reason"]
+    else:
+        server.invoices["in_clean_1"]["billing_reason"] = billing_reason
+    with _make_client(tmp_path, server, mode="live") as client:
+        _sync_usage(client)
+        r = client.post("/v1/evaluate/stripe", json=_stripe_eval_payload())
+        assert r.status_code == 200, r.text
+        verdict = r.json()["verdict"]
+        assert verdict["verdict"] == "ESCALATE_TO_HUMAN"
+        fired = {x["rule_code"]: x["reason"] for x in verdict["rule_results"] if x["triggered"]}
+        assert set(fired) == {"NOT_A_RENEWAL_INVOICE"}
+        assert (billing_reason or "not_reported") in fired["NOT_A_RENEWAL_INVOICE"]
+        assert server.executed_refunds == []
+        queue = client.get("/v1/decisions", params={"verdict": "ESCALATE_TO_HUMAN"}).json()
+        assert [d["ticket_id"] for d in queue] == ["tkt_stripe_001"]
+
+
+def test_stripe_rejects_a_charge_paid_against_another_invoice(tmp_path: Path):
+    server = MockStripeServer()
+    del server.invoices["in_clean_1"]["charge"]  # an invoice that does not name its charge
+    server.charges["ch_other"] = {**server.charges["ch_clean_1"], "id": "ch_other", "invoice": "in_other"}
+    with _make_client(tmp_path, server, mode="live") as client:
+        _sync_usage(client)
+        r = client.post("/v1/evaluate/stripe", json=_stripe_eval_payload(stripe_charge_id="ch_other"))
+        assert r.status_code == 502
+        assert "does not belong to invoice" in r.json()["detail"]
+        assert server.executed_refunds == []
+        assert client.get("/v1/decisions").json() == []
+
+
+def test_stripe_rejects_a_charge_from_another_customer(tmp_path: Path):
+    server = MockStripeServer()
+    server.charges["ch_clean_1"]["customer"] = "cus_someone_else"
+    with _make_client(tmp_path, server, mode="live") as client:
+        _sync_usage(client)
+        r = client.post("/v1/evaluate/stripe", json=_stripe_eval_payload())
+        assert r.status_code == 502
+        assert "does not match invoice customer" in r.json()["detail"]
         assert server.executed_refunds == []
