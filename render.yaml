@@ -1,9 +1,12 @@
-# Render Infrastructure-as-Code Blueprint for RenewGate (v0.4.0)
+# Render Infrastructure-as-Code Blueprint for RenewGate (v1.0.0 — $0 Free Tier Ready)
 # Deploy: Connect your GitHub repository in Render -> New -> Blueprint
+# Note: Free Render Postgres expires after 30 days (or point RENEWGATE_DATABASE_URL to a free permanent Neon/Supabase DB).
+#       Upgrade `plan: free` below when moving to 24/7 always-on paid production.
 
 databases:
   - name: renewgate-postgres
-    plan: starter
+    plan: free
+    region: frankfurt
     databaseName: renewgate
     user: renewgate
     postgresMajorVersion: "16"
@@ -12,9 +15,14 @@ services:
   - type: web
     name: renewgate-api
     runtime: docker
-    plan: starter
+    plan: free
+    region: frankfurt
     healthCheckPath: /healthz
     envVars:
+      - key: PORT
+        value: "8000"
+      - key: WEB_CONCURRENCY
+        value: "1"
       - key: RENEWGATE_DATABASE_URL
         fromDatabase:
           name: renewgate-postgres
