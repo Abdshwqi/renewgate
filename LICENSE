@@ -1,0 +1,29 @@
+PROPRIETARY SOFTWARE LICENSE — ALL RIGHTS RESERVED
+
+Copyright (c) 2026 Abdulla S S Jalhoum (RenewGate).
+All Rights Reserved.
+
+NOTICE: This software, including all source code, algorithms, rule definitions,
+database schemas, audit bundle formats, user interfaces, and accompanying
+documentation (collectively, the "Software"), is the confidential and
+proprietary intellectual property of Abdulla S S Jalhoum.
+
+No permission or license — express, implied, or otherwise — is granted to any
+person or entity obtaining a copy of this Software to use, copy, modify, merge,
+publish, distribute, sublicense, host as a service, reverse-engineer, or sell
+copies or derivative works of the Software without a separate prior written
+commercial license agreement signed by the copyright holder.
+
+Unauthorized reproduction, distribution, or commercial exploitation of this
+Software, or any portion of it, may result in severe civil and criminal
+penalties and will be prosecuted to the maximum extent possible under
+applicable copyright and intellectual property laws.
+
+THIRD-PARTY COMPONENTS
+This Software dynamically imports third-party open-source Python packages
+listed in `requirements.txt`. Those packages remain the property of their
+respective authors under their own open-source licenses.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.

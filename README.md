@@ -136,3 +136,10 @@ Set `RENEWGATE_MCP_REQUESTER_CUSTOMER_ID` and/or `RENEWGATE_MCP_REQUESTER_EMAIL`
 | `GET /v1/ledger/verify` | `admin`, `reviewer`, `auditor` | Verify both hash chains (decisions and reconciliations) for the active tenant. |
 | `GET /v1/audit/export` | `admin`, `auditor` | Export HMAC-SHA256 signed JSON compliance audit bundle. |
 | `POST /v1/backtest`, `POST /v1/backtest/csv` | `admin`, `evaluator` | Read-only historical backtesting (JSON or multipart CSV). |
+
+---
+
+## License
+
+Copyright (c) 2026 **Abdulla S S Jalhoum** (RenewGate). All Rights Reserved.
+Proprietary commercial software — see [`LICENSE`](LICENSE) for full terms.
