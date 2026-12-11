@@ -27,7 +27,7 @@ def test_clean_request_auto_approves(policy):
 def test_all_rules_always_evaluated_in_canonical_order(policy):
     v = evaluate(make_request(has_open_dispute=True), policy)
     assert [r.rule_code for r in v.rule_results] == list(RULE_ORDER)
-    assert len(v.rule_results) == 12
+    assert len(v.rule_results) == 13
     for r in v.rule_results:
         assert (r.reason is not None) == r.triggered
 
@@ -41,6 +41,7 @@ def test_rule_effects(policy):
         "CURRENCY_MISMATCH": "ESCALATE_TO_HUMAN",
         "NOT_A_RENEWAL_INVOICE": "ESCALATE_TO_HUMAN",
         "REQUESTER_NOT_VERIFIED": "ESCALATE_TO_HUMAN",
+        "REFUND_OPERATION_UNRESOLVED": "ESCALATE_TO_HUMAN",
         "RENEWAL_WINDOW_EXCEEDED": "AUTO_DENY",
         "PRIOR_REFUND_IN_CYCLE": "AUTO_DENY",
         "USAGE_TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",

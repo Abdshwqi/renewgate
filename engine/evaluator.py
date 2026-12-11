@@ -13,6 +13,7 @@ from typing import Callable
 
 from engine.canonical import canonical_json
 from engine.models import (
+    ChargeRefundOperation,
     EligibilityVerdict,
     EngineInput,
     PolicyConfig,
@@ -33,6 +34,7 @@ RULE_ORDER: tuple[str, ...] = (
     "CURRENCY_MISMATCH",
     "NOT_A_RENEWAL_INVOICE",
     "REQUESTER_NOT_VERIFIED",
+    "REFUND_OPERATION_UNRESOLVED",
     "RENEWAL_WINDOW_EXCEEDED",
     "PRIOR_REFUND_IN_CYCLE",
     "USAGE_TIMESTAMP_ANOMALY",
@@ -48,6 +50,7 @@ RULE_EFFECTS: dict[str, RuleEffect] = {
     "CURRENCY_MISMATCH": "ESCALATE_TO_HUMAN",
     "NOT_A_RENEWAL_INVOICE": "ESCALATE_TO_HUMAN",
     "REQUESTER_NOT_VERIFIED": "ESCALATE_TO_HUMAN",
+    "REFUND_OPERATION_UNRESOLVED": "ESCALATE_TO_HUMAN",
     "RENEWAL_WINDOW_EXCEEDED": "AUTO_DENY",
     "PRIOR_REFUND_IN_CYCLE": "AUTO_DENY",
     "USAGE_TIMESTAMP_ANOMALY": "ESCALATE_TO_HUMAN",
@@ -64,6 +67,7 @@ TIER1_ESCALATE = frozenset(
         "CURRENCY_MISMATCH",
         "NOT_A_RENEWAL_INVOICE",
         "REQUESTER_NOT_VERIFIED",
+        "REFUND_OPERATION_UNRESOLVED",
     }
 )
 TIER2_DENY = frozenset({"RENEWAL_WINDOW_EXCEEDED", "PRIOR_REFUND_IN_CYCLE"})
@@ -170,9 +174,22 @@ def _renewal_window(r: EngineInput, p: PolicyConfig) -> str | None:
     return None
 
 
+def _refund_operation_unresolved(r: EngineInput, p: PolicyConfig) -> str | None:
+    # Tier 1: RenewGate already started a refund on this charge and does not know (or could
+    # not complete) its outcome, so no second refund may be decided until a human checks Stripe.
+    if r.charge_refund_operation == "unresolved":
+        return (
+            "A RenewGate refund on this charge is reserved, in flight, refused by Stripe or of unknown "
+            "outcome; a human must check Stripe before any further refund."
+        )
+    return None
+
+
 def _prior_refund_in_cycle(r: EngineInput, p: PolicyConfig) -> str | None:
     if r.prior_refund_in_cycle is True:
         return "A refund was already issued for this billing cycle."
+    if r.charge_refund_operation == "completed":
+        return "RenewGate already refunded this renewal charge."
     return None
 
 
@@ -227,6 +244,7 @@ RULE_CHECKS: dict[str, _Check] = {
     "CURRENCY_MISMATCH": _currency_mismatch,
     "NOT_A_RENEWAL_INVOICE": _not_a_renewal_invoice,
     "REQUESTER_NOT_VERIFIED": _requester_not_verified,
+    "REFUND_OPERATION_UNRESOLVED": _refund_operation_unresolved,
     "RENEWAL_WINDOW_EXCEEDED": _renewal_window,
     "PRIOR_REFUND_IN_CYCLE": _prior_refund_in_cycle,
     "USAGE_TIMESTAMP_ANOMALY": _usage_timestamp_anomaly,
@@ -267,6 +285,17 @@ def to_engine_input(
             requester_match=requester_match,
         )
     raise TypeError("evaluate() requires a RefundEvaluationRequest or EngineInput")
+
+
+def with_charge_refund_operation(
+    engine_input: EngineInput, charge_refund_operation: ChargeRefundOperation | None
+) -> EngineInput:
+    """Add what RenewGate's refund-operation ledger shows for the charge (a server fact)."""
+    if engine_input.charge_refund_operation == charge_refund_operation:
+        return engine_input
+    data = engine_input.model_dump(mode="python")
+    data["charge_refund_operation"] = charge_refund_operation
+    return EngineInput.model_validate(data)
 
 
 def compute_decision_id(

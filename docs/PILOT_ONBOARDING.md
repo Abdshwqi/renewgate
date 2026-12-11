@@ -40,7 +40,7 @@ curl -X POST https://<your-host>/v1/admin/tenants \
   }'
 ```
 
-> **Tip (Least-Privilege Stripe Key):** Have the customer issue a **Stripe Restricted API Key** with **Read** access to `Invoices`, `Charges`, `Subscriptions`, `Customers`, and `Disputes`, and **Write** access to `Charges / Refunds` only. RenewGate encrypts it at rest with **AES-256-GCM** bound to `AAD = renewgate:tenant:acme_saas`.
+> **Tip (Least-Privilege Stripe Key):** Have the customer issue a **Stripe Restricted API Key** with **Read** access to `Invoices`, `Charges`, `Subscriptions`, `Customers`, and `Disputes`, and **Write** access to `Charges / Refunds` only (write includes reading refunds, which RenewGate needs to look up a refund whose response was lost). RenewGate encrypts it at rest with **AES-256-GCM** bound to `AAD = renewgate:tenant:acme_saas`.
 
 2. Mint three least-privilege tenant keys (`POST /v1/admin/tenants/acme_saas/keys`):
    * `telemetry` key -> Customer backend streams post-renewal usage events / heartbeats to `POST /v1/usage/events`.
@@ -63,5 +63,7 @@ curl -X PATCH https://<your-host>/v1/admin/tenants/acme_saas \
   -H "Content-Type: application/json" \
   -d '{"execution_mode": "live"}'
 ```
+
+In `live` mode RenewGate makes at most one refund per Stripe charge. If Stripe does not answer (timeout, 5xx), the evaluation returns `502` with `detail.refund_operation.state = "unknown"`: the helpdesk can simply send the same ticket again, or an operator can run `POST /v1/refund-operations/{charge_id}/resume` with the tenant's `admin` key. Either way RenewGate first looks the refund up in Stripe and never creates a second one. Check `GET /v1/refund-operations?state=unknown` and `?state=failed` daily during the first weeks; a `failed` operation (Stripe refused the refund) needs a person to resolve it in Stripe and record the outcome via `POST /v1/reconcile/{decision_id}`.
 
 At the end of every month or quarter, their finance/compliance team can export a cryptographically signed audit bundle via `GET /v1/audit/export` and verify both the decision chain and reconciliation chain offline with `scripts/verify_audit_bundle.py`.

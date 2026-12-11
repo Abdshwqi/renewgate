@@ -19,6 +19,7 @@ from integrations.stripe_gateway import (
     StripeGateway,
     StripeGatewayError,
     StripeRefundResult,
+    StripeRequestRejected,
     StripeWebhookError,
     verify_stripe_webhook,
 )
@@ -33,6 +34,7 @@ __all__ = [
     "StripeGateway",
     "StripeGatewayError",
     "StripeRefundResult",
+    "StripeRequestRejected",
     "StripeWebhookError",
     "build_generic_escalation_event",
     "build_helpdesk_response",

@@ -18,7 +18,7 @@ from typing import Any, Protocol, get_args
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from engine.models import MAX_AMOUNT_CENTS, StripeRefundStatus
+from engine.models import MAX_AMOUNT_CENTS, StripeRefundStatus, refund_idempotency_key
 
 OPEN_DISPUTE_STATUSES: frozenset[str] = frozenset(
     {
@@ -31,12 +31,32 @@ OPEN_DISPUTE_STATUSES: frozenset[str] = frozenset(
 ACTIVE_REFUND_STATUSES: frozenset[str] = frozenset({"pending", "requires_action", "succeeded"})
 VALID_STRIPE_STATUSES: frozenset[str] = frozenset(get_args(StripeRefundStatus))
 MAX_CHARGE_PAGES = 5
+MAX_REFUND_PAGES = 5
+# Client errors after which the same request may still be carried out: a timeout, an
+# idempotency conflict (the first request is still running), a rate limit, or a key Stripe
+# refused (nothing was done; it can be retried once the key is fixed). Any other 4xx is
+# a definitive refusal.
+RETRYABLE_CLIENT_STATUSES: frozenset[int] = frozenset({401, 403, 408, 409, 425, 429})
 # Reported when a Stripe invoice carries no billing_reason; never treated as a renewal.
 BILLING_REASON_NOT_REPORTED = "not_reported"
 
 
 class StripeGatewayError(RuntimeError):
-    """Raised whenever Stripe returns an error, times out, or omits required fields."""
+    """Raised whenever Stripe returns an error, times out, or omits required fields.
+
+    For a refund this means the outcome is not known: Stripe may have created it.
+    """
+
+
+class StripeRequestRejected(StripeGatewayError):
+    """Stripe definitively refused the request (a 4xx other than RETRYABLE_CLIENT_STATUSES).
+
+    Nothing was created, and repeating the request would be refused the same way.
+    """
+
+    def __init__(self, message: str, *, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class StripeWebhookError(ValueError):
@@ -89,6 +109,13 @@ class StripeGateway(Protocol):
         decision_id: str,
         ticket_id: str,
     ) -> StripeRefundResult: ...
+
+    def find_refund_for_decision(
+        self,
+        *,
+        stripe_charge_id: str,
+        decision_id: str,
+    ) -> StripeRefundResult | None: ...
 
 
 def _require_non_empty_str(obj: dict[str, Any], key: str, context: str) -> str:
@@ -198,9 +225,10 @@ class HttpStripeGateway:
 
         if resp.status_code >= 400:
             err_msg = payload.get("error", {}).get("message") if isinstance(payload, dict) else None
-            raise StripeGatewayError(
-                f"Stripe API error (HTTP {resp.status_code}) on {method} {path}: {err_msg or resp.text}"
-            )
+            message = f"Stripe API error (HTTP {resp.status_code}) on {method} {path}: {err_msg or resp.text}"
+            if resp.status_code < 500 and resp.status_code not in RETRYABLE_CLIENT_STATUSES:
+                raise StripeRequestRejected(message, status_code=resp.status_code)
+            raise StripeGatewayError(message)
         if not isinstance(payload, dict):
             raise StripeGatewayError(f"Stripe response on {method} {path} must be a JSON object")
         return payload
@@ -369,16 +397,54 @@ class HttpStripeGateway:
                 "metadata[renewgate_decision_id]": decision_id,
                 "metadata[renewgate_ticket_id]": ticket_id,
             },
-            headers={"Idempotency-Key": f"renewgate_{decision_id}"},
+            headers={"Idempotency-Key": refund_idempotency_key(decision_id)},
         )
-        refund_id = _require_non_empty_str(payload, "id", "refund")
-        raw_status = _require_non_empty_str(payload, "status", "refund").lower()
-        if raw_status not in VALID_STRIPE_STATUSES:
-            raise StripeGatewayError(f"Stripe returned unexpected refund status: {raw_status!r}")
-        return StripeRefundResult(
-            stripe_refund_id=refund_id,
-            actual_stripe_status=raw_status,  # type: ignore[arg-type]
+        return _refund_result(payload)
+
+    def find_refund_for_decision(
+        self,
+        *,
+        stripe_charge_id: str,
+        decision_id: str,
+    ) -> StripeRefundResult | None:
+        """The refund this decision created on the charge (by its metadata), if Stripe has one.
+
+        Used before repeating a refund call whose outcome is unknown: Stripe keeps
+        idempotency keys for about a day only, so a late retry must not rely on them.
+        Raises StripeGatewayError when the charge's refunds cannot all be read.
+        """
+        params: dict[str, Any] = {"charge": stripe_charge_id, "limit": 100}
+        for _ in range(MAX_REFUND_PAGES):
+            payload = self._request("GET", "/v1/refunds", params=params)
+            data = payload.get("data")
+            if not isinstance(data, list):
+                raise StripeGatewayError("Stripe refund list is missing 'data'")
+            for refund in data:
+                if not isinstance(refund, dict):
+                    continue
+                metadata = refund.get("metadata")
+                if isinstance(metadata, dict) and metadata.get("renewgate_decision_id") == decision_id:
+                    return _refund_result(refund)
+            if not payload.get("has_more"):
+                return None
+            last = data[-1] if data else None
+            if not isinstance(last, dict) or not isinstance(last.get("id"), str):
+                break
+            params = {**params, "starting_after": last["id"]}
+        raise StripeGatewayError(
+            f"could not read every refund on charge '{stripe_charge_id}' to look for decision '{decision_id}'"
         )
+
+
+def _refund_result(payload: dict[str, Any]) -> StripeRefundResult:
+    refund_id = _require_non_empty_str(payload, "id", "refund")
+    raw_status = _require_non_empty_str(payload, "status", "refund").lower()
+    if raw_status not in VALID_STRIPE_STATUSES:
+        raise StripeGatewayError(f"Stripe returned unexpected refund status: {raw_status!r}")
+    return StripeRefundResult(
+        stripe_refund_id=refund_id,
+        actual_stripe_status=raw_status,  # type: ignore[arg-type]
+    )
 
 
 def verify_stripe_webhook(

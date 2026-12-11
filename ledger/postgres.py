@@ -6,6 +6,9 @@ immutable policy registry, and usage telemetry store.
   without blocking unrelated tenants.
 * PL/pgSQL triggers enforce append-only immutability on ``audit_ledger``,
   ``reconciliations`` and ``policies``.
+* ``refund_operations`` (one RenewGate refund per Stripe charge) is reserved under the
+  tenant's ``ledger_head`` lock with the approving decision; each Stripe attempt locks the
+  operation's row (``FOR UPDATE``) to claim it and to record its outcome.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import json
 import secrets
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
 
 from engine.canonical import canonical_json
@@ -32,6 +35,7 @@ from engine.models import (
     PolicyVersionRecord,
     ReconciliationRecord,
     ReconciliationRequest,
+    RefundOperation,
     TenantConfig,
     TenantCreateRequest,
     TenantUpdateRequest,
@@ -55,9 +59,24 @@ from ledger.store import (
     LedgerIntegrityError,
     PolicyNotFoundError,
     PolicyVersionConflictError,
+    EXECUTED_REFUND_FOR_DECISION_SQL,
+    REFUND_ATTEMPT_FINISH_SQL,
+    REFUND_ATTEMPT_START_SQL,
+    REFUND_OPERATION_BY_CHARGE_SQL,
+    REFUND_OPERATION_INSERT_SQL,
+    REFUND_OPERATION_SELECT,
+    RefundOperationConflict,
+    RefundOperationNotFoundError,
     TenantAlreadyExistsError,
     TenantNotFoundError,
     assemble_tenant_snapshot,
+    check_refund_reservation,
+    new_refund_operation_values,
+    refund_attempt_claimable,
+    refund_attempt_reconciliation,
+    refund_operation_from_row,
+    refund_operation_timestamp,
+    truncate_refund_error,
     combine_verifications,
     compute_record_hash,
     metrics_summary,
@@ -191,6 +210,28 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_reconciliations_decision ON reconciliations(tenant_id, decision_id)",
+    """
+    CREATE TABLE IF NOT EXISTS refund_operations (
+        tenant_id          TEXT NOT NULL,
+        stripe_charge_id   TEXT NOT NULL,
+        decision_id        TEXT NOT NULL,
+        ticket_id          TEXT NOT NULL,
+        amount_cents       BIGINT NOT NULL CHECK (amount_cents > 0),
+        currency           TEXT NOT NULL,
+        idempotency_key    TEXT NOT NULL,
+        state              TEXT NOT NULL CHECK (state IN ('reserved','submitted','completed','failed','unknown')),
+        attempts           INTEGER NOT NULL DEFAULT 0,
+        stripe_refund_id   TEXT,
+        last_error         TEXT,
+        created_at         TEXT NOT NULL,
+        first_submitted_at TEXT,
+        updated_at         TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, stripe_charge_id),
+        UNIQUE (tenant_id, decision_id),
+        FOREIGN KEY (tenant_id, decision_id) REFERENCES audit_ledger(tenant_id, decision_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_refund_operations_state ON refund_operations(tenant_id, state)",
     """
     CREATE TABLE IF NOT EXISTS reconciliation_head (
         tenant_id        TEXT PRIMARY KEY,
@@ -902,12 +943,19 @@ class PostgresLedger:
         *,
         tenant_id: str = "default",
         facts_source: FactsSource = "caller_supplied",
+        reserve_refund: bool = False,
+        now: datetime | None = None,
     ) -> tuple[EligibilityVerdict, bool]:
+        """See Ledger.record_decision (including ``reserve_refund``)."""
         tid = validate_tenant_id(tenant_id)
         source = validate_facts_source(facts_source)
+        if reserve_refund:
+            check_refund_reservation(verdict, source)
+        reserved_at = refund_operation_timestamp(now)
         genesis = genesis_hash_for_tenant(tid)
         with self._write_txn() as cur:
-            # Serialize writers per tenant BEFORE the idempotency check.
+            # Serialize writers per tenant BEFORE the idempotency check. The same lock
+            # serializes refund reservations, which are only ever made here.
             cur.execute(
                 "SELECT row_count, last_record_hash FROM ledger_head WHERE tenant_id = %s FOR UPDATE",
                 (tid,),
@@ -920,7 +968,13 @@ class PostgresLedger:
             )
             existing = cur.fetchone()
             if existing is not None:
-                return EligibilityVerdict.model_validate_json(existing["verdict_json"]), False
+                stored = EligibilityVerdict.model_validate_json(existing["verdict_json"])
+                if reserve_refund and stored.verdict == "AUTO_APPROVE":
+                    self._reserve_refund_in_txn(cur, tid, engine_input, stored.decision_id, reserved_at)
+                return stored, False
+            if reserve_refund:
+                # Refuse before appending, so a decision that cannot hold the charge is never recorded.
+                self._refund_holder_in_txn(cur, tid, engine_input.stripe_charge_id, verdict.decision_id)
 
             cur.execute(
                 "SELECT record_hash FROM audit_ledger WHERE tenant_id = %s ORDER BY id DESC LIMIT 1",
@@ -956,7 +1010,131 @@ class PostgresLedger:
                 "UPDATE ledger_head SET row_count = row_count + 1, last_record_hash = %s WHERE tenant_id = %s",
                 (record_hash, tid),
             )
+            if reserve_refund:
+                self._reserve_refund_in_txn(cur, tid, engine_input, verdict.decision_id, reserved_at)
             return verdict, True
+
+    # ------------------------------------------------------------------ #
+    # Refund operations: at most one RenewGate refund per Stripe charge
+    # ------------------------------------------------------------------ #
+    def _refund_holder_in_txn(
+        self, cur: Any, tid: str, stripe_charge_id: str, decision_id: str
+    ) -> RefundOperation | None:
+        cur.execute(REFUND_OPERATION_BY_CHARGE_SQL.format(p="%s"), (tid, stripe_charge_id))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        op = refund_operation_from_row(row)
+        if op.decision_id != decision_id:
+            raise RefundOperationConflict(op)
+        return op
+
+    def _reserve_refund_in_txn(
+        self, cur: Any, tid: str, engine_input: EngineInput, decision_id: str, at: str
+    ) -> None:
+        if self._refund_holder_in_txn(cur, tid, engine_input.stripe_charge_id, decision_id) is not None:
+            return
+        cur.execute(EXECUTED_REFUND_FOR_DECISION_SQL.format(p="%s"), (tid, decision_id))
+        executed = cur.fetchone()
+        cur.execute(
+            REFUND_OPERATION_INSERT_SQL.format(p="%s"),
+            new_refund_operation_values(
+                tid,
+                engine_input,
+                decision_id,
+                at=at,
+                executed_refund_id=executed["stripe_refund_id"] if executed is not None else None,
+            ),
+        )
+
+    def get_refund_operation(self, stripe_charge_id: str, *, tenant_id: str = "default") -> RefundOperation | None:
+        tid = validate_tenant_id(tenant_id)
+        with self._snapshot_read() as cur:
+            cur.execute(REFUND_OPERATION_BY_CHARGE_SQL.format(p="%s"), (tid, stripe_charge_id))
+            row = cur.fetchone()
+        return None if row is None else refund_operation_from_row(row)
+
+    def list_refund_operations(
+        self, *, tenant_id: str = "default", state: str | None = None, limit: int = 200
+    ) -> list[RefundOperation]:
+        tid = validate_tenant_id(tenant_id)
+        sql = REFUND_OPERATION_SELECT + " WHERE tenant_id = %s"
+        params: list[Any] = [tid]
+        if state is not None:
+            sql += " AND state = %s"
+            params.append(state)
+        sql += " ORDER BY updated_at DESC, stripe_charge_id LIMIT %s"
+        params.append(int(limit))
+        with self._snapshot_read() as cur:
+            cur.execute(sql, tuple(params))
+            rows = cur.fetchall()
+        return [refund_operation_from_row(r) for r in rows]
+
+    def start_refund_attempt(
+        self,
+        stripe_charge_id: str,
+        *,
+        tenant_id: str = "default",
+        decision_id: str,
+        now: datetime,
+        stale_after: timedelta,
+    ) -> tuple[RefundOperation, bool]:
+        """See Ledger.start_refund_attempt; the operation's row is locked while it is claimed."""
+        tid = validate_tenant_id(tenant_id)
+        at = refund_operation_timestamp(now)
+        sql = REFUND_OPERATION_BY_CHARGE_SQL.format(p="%s")
+        with self._write_txn() as cur:
+            cur.execute(sql + " FOR UPDATE", (tid, stripe_charge_id))
+            row = cur.fetchone()
+            if row is None:
+                raise RefundOperationNotFoundError(stripe_charge_id)
+            op = refund_operation_from_row(row)
+            if op.decision_id != decision_id:
+                raise RefundOperationConflict(op)
+            if not refund_attempt_claimable(op, now, stale_after):
+                return op, False
+            cur.execute(REFUND_ATTEMPT_START_SQL.format(p="%s"), (at, at, tid, stripe_charge_id))
+            cur.execute(sql, (tid, stripe_charge_id))
+            return refund_operation_from_row(cur.fetchone()), True
+
+    def finish_refund_attempt(
+        self,
+        stripe_charge_id: str,
+        *,
+        tenant_id: str = "default",
+        attempt: int,
+        outcome: str,
+        stripe_refund_id: str | None = None,
+        stripe_status: str | None = None,
+        error: str | None = None,
+        recorded_by: str,
+        now: datetime,
+    ) -> tuple[RefundOperation, ReconciliationRecord | None]:
+        """See Ledger.finish_refund_attempt. Locks the operation's row, then the reconciliation head."""
+        tid = validate_tenant_id(tenant_id)
+        actor = validate_recorded_by(recorded_by)
+        request = refund_attempt_reconciliation(outcome, stripe_refund_id, stripe_status)
+        at = refund_operation_timestamp(now)
+        sql = REFUND_OPERATION_BY_CHARGE_SQL.format(p="%s")
+        with self._write_txn() as cur:
+            cur.execute(sql + " FOR UPDATE", (tid, stripe_charge_id))
+            row = cur.fetchone()
+            if row is None:
+                raise RefundOperationNotFoundError(stripe_charge_id)
+            op = refund_operation_from_row(row)
+            if op.state != "submitted" or op.attempts != attempt:
+                return op, None
+            record = (
+                None
+                if request is None
+                else self._append_reconciliation_in_txn(cur, tid, op.decision_id, request, actor)
+            )
+            cur.execute(
+                REFUND_ATTEMPT_FINISH_SQL.format(p="%s"),
+                (outcome, stripe_refund_id, truncate_refund_error(error), at, tid, stripe_charge_id),
+            )
+            cur.execute(sql, (tid, stripe_charge_id))
+            return refund_operation_from_row(cur.fetchone()), record
 
     def get_verdict(self, decision_id: str, *, tenant_id: str = "default") -> EligibilityVerdict | None:
         tid = validate_tenant_id(tenant_id)
@@ -986,42 +1164,52 @@ class PostgresLedger:
     ) -> ReconciliationRecord:
         tid = validate_tenant_id(tenant_id)
         actor = validate_recorded_by(recorded_by)
-        genesis = reconciliation_genesis_hash(tid)
         with self._write_txn() as cur:
-            # Serialize writers per tenant on the chain head before reading the tail.
-            cur.execute(
-                "SELECT row_count, last_record_hash FROM reconciliation_head WHERE tenant_id = %s FOR UPDATE",
-                (tid,),
-            )
-            head = cur.fetchone()
-            cur.execute(
-                "SELECT 1 AS ok FROM audit_ledger WHERE tenant_id = %s AND decision_id = %s",
-                (tid, decision_id),
-            )
-            if cur.fetchone() is None:
-                raise DecisionNotFoundError(decision_id)
-            cur.execute(
-                "SELECT record_hash FROM reconciliations WHERE tenant_id = %s AND record_hash IS NOT NULL "
-                "ORDER BY id DESC LIMIT 1",
-                (tid,),
-            )
-            tail = cur.fetchone()
-            tail_hash = tail["record_hash"] if tail is not None else genesis
-            if head is None or head["last_record_hash"] != tail_hash:
-                raise LedgerIntegrityError("reconciliation_head does not match chain tail; refusing to append")
-            record = new_reconciliation_record(decision_id, request, actor, prev_hash=head["last_record_hash"])
-            placeholders = ", ".join("%s" for _ in RECONCILIATION_HASHED_COLUMNS)
-            cur.execute(
-                f"INSERT INTO reconciliations (tenant_id, {', '.join(RECONCILIATION_HASHED_COLUMNS)}, record_hash) "
-                f"VALUES (%s, {placeholders}, %s) RETURNING id",
-                (tid, *[record[c] for c in RECONCILIATION_HASHED_COLUMNS], record["record_hash"]),
-            )
-            new_id = int(cur.fetchone()["id"])
-            cur.execute(
-                "UPDATE reconciliation_head SET row_count = row_count + 1, last_record_hash = %s "
-                "WHERE tenant_id = %s",
-                (record["record_hash"], tid),
-            )
+            return self._append_reconciliation_in_txn(cur, tid, decision_id, request, actor)
+
+    def _append_reconciliation_in_txn(
+        self,
+        cur: Any,
+        tid: str,
+        decision_id: str,
+        request: ReconciliationRequest,
+        actor: str,
+    ) -> ReconciliationRecord:
+        genesis = reconciliation_genesis_hash(tid)
+        # Serialize writers per tenant on the chain head before reading the tail.
+        cur.execute(
+            "SELECT row_count, last_record_hash FROM reconciliation_head WHERE tenant_id = %s FOR UPDATE",
+            (tid,),
+        )
+        head = cur.fetchone()
+        cur.execute(
+            "SELECT 1 AS ok FROM audit_ledger WHERE tenant_id = %s AND decision_id = %s",
+            (tid, decision_id),
+        )
+        if cur.fetchone() is None:
+            raise DecisionNotFoundError(decision_id)
+        cur.execute(
+            "SELECT record_hash FROM reconciliations WHERE tenant_id = %s AND record_hash IS NOT NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (tid,),
+        )
+        tail = cur.fetchone()
+        tail_hash = tail["record_hash"] if tail is not None else genesis
+        if head is None or head["last_record_hash"] != tail_hash:
+            raise LedgerIntegrityError("reconciliation_head does not match chain tail; refusing to append")
+        record = new_reconciliation_record(decision_id, request, actor, prev_hash=head["last_record_hash"])
+        placeholders = ", ".join("%s" for _ in RECONCILIATION_HASHED_COLUMNS)
+        cur.execute(
+            f"INSERT INTO reconciliations (tenant_id, {', '.join(RECONCILIATION_HASHED_COLUMNS)}, record_hash) "
+            f"VALUES (%s, {placeholders}, %s) RETURNING id",
+            (tid, *[record[c] for c in RECONCILIATION_HASHED_COLUMNS], record["record_hash"]),
+        )
+        new_id = int(cur.fetchone()["id"])
+        cur.execute(
+            "UPDATE reconciliation_head SET row_count = row_count + 1, last_record_hash = %s "
+            "WHERE tenant_id = %s",
+            (record["record_hash"], tid),
+        )
         return ReconciliationRecord(
             id=new_id,
             decision_id=decision_id,
