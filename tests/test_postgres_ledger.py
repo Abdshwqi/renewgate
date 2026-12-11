@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from engine.canonical import canonical_json
 from engine.evaluator import evaluate, to_engine_input
 from engine.models import ReconciliationRequest
 from engine.paths import DEFAULT_POLICY_PATH
-from ledger import Ledger, LedgerIntegrityError, PostgresLedger, open_ledger
+from ledger import Ledger, LedgerIntegrityError, PostgresLedger, RefundOperationConflict, open_ledger
 from ledger.store import SCHEMA as SQLITE_SCHEMA
 from tests.conftest import make_request
 
@@ -439,3 +440,58 @@ def test_live_postgres_instance(policy):
     assert restarted.get_tenant_runtime_secrets("default")["stripe_api_key"] == f"sk_test_env2_{run}"
     restarted.configure_default_tenant(**{**env, "stripe_api_key": None}, seed_policy=policy)
     assert restarted.get_tenant_runtime_secrets("default")["stripe_api_key"] is None
+
+    # 4. Refund operations across workers (separate ledger instances, so only PostgreSQL's
+    #    locks serialize them): one charge is reserved by exactly one of many approvals, and
+    #    exactly one worker claims each Stripe attempt.
+    workers = [PostgresLedger(url, secret_box=box) for _ in range(4)]
+    charge = f"ch_live_pg_{run}"
+    approvals = []
+    for i in range(12):
+        ei = to_engine_input(
+            make_request(ticket_id=f"tkt_live_pg_op_{run}_{i}", stripe_charge_id=charge),
+            billing_reason="subscription_cycle",
+            requester_match="customer_id",
+        )
+        approvals.append((ei, evaluate(ei, policy)))
+    assert {v.verdict for _, v in approvals} == {"AUTO_APPROVE"}
+
+    def _reserve(idx: int) -> str | None:
+        ei, v = approvals[idx]
+        try:
+            workers[idx % len(workers)].record_decision(
+                ei, v, tenant_id=tid, facts_source="stripe_verified", reserve_refund=True
+            )
+        except RefundOperationConflict:
+            return None
+        return v.decision_id
+
+    with ThreadPoolExecutor(max_workers=len(approvals)) as pool:
+        holders = [d for d in pool.map(_reserve, range(len(approvals))) if d is not None]
+    assert len(holders) == 1
+    assert live_pg.row_count(tenant_id=tid) == 1
+    op = live_pg.get_refund_operation(charge, tenant_id=tid)
+    assert (op.decision_id, op.state) == (holders[0], "reserved")
+
+    now = datetime.now(timezone.utc)
+
+    def _claim(idx: int) -> bool:
+        return workers[idx % len(workers)].start_refund_attempt(
+            charge, tenant_id=tid, decision_id=holders[0], now=now, stale_after=timedelta(minutes=2)
+        )[1]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(_claim, range(8))).count(True) == 1
+    done, record = live_pg.finish_refund_attempt(
+        charge,
+        tenant_id=tid,
+        attempt=1,
+        outcome="completed",
+        stripe_refund_id=f"re_live_pg_{run}",
+        stripe_status="succeeded",
+        recorded_by="stripe_execution:ci",
+        now=now,
+    )
+    assert done.state == "completed" and record is not None and record.stripe_refund_id == f"re_live_pg_{run}"
+    assert [o.stripe_charge_id for o in live_pg.list_refund_operations(tenant_id=tid, state="completed")] == [charge]
+    assert live_pg.verify_hash_chain(tenant_id=tid).valid

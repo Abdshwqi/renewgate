@@ -37,9 +37,12 @@ from engine.models import (
     REQUESTER_MATCHED,
     PolicyPublishRequest,
     PolicyVersionRecord,
+    ChargeRefundOperation,
     ReconciliationRecord,
     ReconciliationRequest,
     RefundEvaluationRequest,
+    RefundOperation,
+    RefundOperationState,
     StripeEvaluationRequest,
     TenantConfig,
     TenantCreateRequest,
@@ -56,11 +59,14 @@ from integrations.helpdesk import (
 )
 from integrations.notifications import EscalationNotifier
 from integrations.stripe_gateway import (
+    ACTIVE_REFUND_STATUSES,
     VALID_STRIPE_STATUSES,
     HttpStripeGateway,
     StripeBillingContext,
     StripeGateway,
     StripeGatewayError,
+    StripeRefundResult,
+    StripeRequestRejected,
     StripeWebhookError,
     verify_stripe_webhook,
 )
@@ -70,6 +76,7 @@ from ledger import (
     LedgerIntegrityError,
     PolicyNotFoundError,
     PolicyVersionConflictError,
+    RefundOperationConflict,
     SecretEncryptionError,
     TenantAlreadyExistsError,
     TenantNotFoundError,
@@ -89,6 +96,9 @@ DECISION_ONLY_HEADER = "X-RenewGate-Execution"
 # recorded_by values for reconciliations the server writes itself.
 STRIPE_WEBHOOK_ACTOR = "stripe_webhook"
 STRIPE_EXECUTION_ACTOR_PREFIX = "stripe_execution:"  # + the actor whose request triggered it
+# A refund attempt still 'submitted' after this long has lost its worker (a Stripe call
+# times out after 10 seconds), so a later request may take the operation over.
+REFUND_ATTEMPT_STALE_AFTER = timedelta(minutes=2)
 # All API keys of one tenant together may use this many times the per-key rate limit.
 TENANT_RATE_LIMIT_MULTIPLIER = 4
 
@@ -121,6 +131,13 @@ class StripeEvaluationResponse(BaseModel):
     # Only returned when the requester matched the invoice's customer, so a caller cannot
     # read someone else's billing details by naming their invoice.
     billing_context: StripeBillingContext | None = None
+    reconciliation: ReconciliationRecord | None = None
+    # Live mode: the charge's refund operation (one RenewGate refund per charge) as it stands.
+    refund_operation: RefundOperation | None = None
+
+
+class RefundOperationResumeResponse(BaseModel):
+    refund_operation: RefundOperation
     reconciliation: ReconciliationRecord | None = None
 
 
@@ -471,8 +488,8 @@ def create_app(
         tenant_id: str,
         runtime: dict[str, Any],
         requested_by: str,
-    ) -> ReconciliationRecord | None:
-        """Shadow/live execution. Only call this for build_verified_request() decisions.
+    ) -> tuple[ReconciliationRecord | None, RefundOperation | None]:
+        """Shadow/live execution. Only call this for decide_verified() decisions.
 
         ``requested_by`` is the authenticated actor whose request triggered execution; it is
         recorded on the resulting reconciliation.
@@ -480,7 +497,7 @@ def create_app(
         mode = runtime["execution_mode"]
         execution_actor = f"{STRIPE_EXECUTION_ACTOR_PREFIX}{requested_by}"
         if mode == "decision_only" or stored.verdict != "AUTO_APPROVE":
-            return None
+            return None, None
         if mode == "live" and not settings.require_auth:
             # Defence in depth: startup already refuses this combination.
             raise HTTPException(
@@ -488,52 +505,210 @@ def create_app(
                 detail="live refund execution is disabled while RENEWGATE_REQUIRE_AUTH=false",
             )
 
-        existing = ledger.list_reconciliations(stored.decision_id, tenant_id=tenant_id)
         if mode == "shadow":
+            existing = ledger.list_reconciliations(stored.decision_id, tenant_id=tenant_id)
             for rec in reversed(existing):
                 if rec.actual_stripe_status == "not_executed":
-                    return rec
-            return ledger.add_reconciliation(
-                stored.decision_id,
-                ReconciliationRequest(actual_stripe_status="not_executed"),
-                tenant_id=tenant_id,
-                recorded_by=execution_actor,
+                    return rec, None
+            return (
+                ledger.add_reconciliation(
+                    stored.decision_id,
+                    ReconciliationRequest(actual_stripe_status="not_executed"),
+                    tenant_id=tenant_id,
+                    recorded_by=execution_actor,
+                ),
+                None,
             )
 
-        # mode == "live"
-        for rec in reversed(existing):
-            if rec.stripe_refund_id and rec.actual_stripe_status in (
-                "succeeded",
-                "pending",
-                "requires_action",
-            ):
-                return rec
-
-        gw = stripe_gateway_for_tenant(tenant_id, runtime)
-        try:
-            refund_res = gw.execute_refund(
-                stripe_charge_id=engine_input.stripe_charge_id,
-                amount_cents=engine_input.amount_cents,
-                decision_id=stored.decision_id,
-                ticket_id=engine_input.ticket_id,
-            )
-        except StripeGatewayError as exc:
+        # mode == "live": record_decision reserved the charge's refund operation for this decision.
+        op = ledger.get_refund_operation(engine_input.stripe_charge_id, tenant_id=tenant_id)
+        if op is None or op.decision_id != stored.decision_id:
             raise HTTPException(
-                status_code=502,
-                detail={
-                    "message": f"Stripe refund execution failed: {exc}",
-                    "decision_id": stored.decision_id,
-                },
-            ) from exc
+                status_code=503,
+                detail="the refund operation of this approved decision is missing; nothing was executed",
+            )
+        return run_refund_operation(op, tenant_id=tenant_id, runtime=runtime, requested_by=requested_by)
 
-        return ledger.add_reconciliation(
-            stored.decision_id,
-            ReconciliationRequest(
-                stripe_refund_id=refund_res.stripe_refund_id,
-                actual_stripe_status=refund_res.actual_stripe_status,
-            ),
+    def latest_refund_reconciliation(decision_id: str, tenant_id: str) -> ReconciliationRecord | None:
+        for rec in reversed(ledger.list_reconciliations(decision_id, tenant_id=tenant_id)):
+            if rec.actual_stripe_status not in (None, "not_executed"):
+                return rec
+        return None
+
+    def charge_refund_operation_fact(op: RefundOperation | None, tenant_id: str) -> ChargeRefundOperation | None:
+        if op is None:
+            return None
+        if op.state != "completed":
+            return "unresolved"
+        latest = latest_refund_reconciliation(op.decision_id, tenant_id)
+        if latest is not None and latest.actual_stripe_status in ("failed", "canceled"):
+            # Stripe later reported the refund failed: no money reached the customer.
+            return "unresolved"
+        return "completed"
+
+    def refund_operation_error(op: RefundOperation, message: str) -> HTTPException:
+        return HTTPException(
+            status_code=502,
+            detail={
+                "message": message,
+                "decision_id": op.decision_id,
+                "refund_operation": op.model_dump(mode="json"),
+            },
+        )
+
+    def run_refund_operation(
+        op: RefundOperation,
+        *,
+        tenant_id: str,
+        runtime: dict[str, Any],
+        requested_by: str,
+    ) -> tuple[ReconciliationRecord | None, RefundOperation]:
+        """Carry a refund operation toward a known outcome, with at most one Stripe call at a time.
+
+        Raises 502 when the outcome is unknown (the same request resumes it later, with the
+        same idempotency key) or Stripe refused the refund (a human takes over). Returns the
+        operation still 'submitted' when another request is calling Stripe for it.
+        """
+        if op.state == "failed":
+            raise refund_operation_error(
+                op, f"Stripe refused this refund; a human must resolve it in Stripe: {op.last_error}"
+            )
+        if op.state == "completed":
+            return latest_refund_reconciliation(op.decision_id, tenant_id), op
+        gw = stripe_gateway_for_tenant(tenant_id, runtime)  # 503 before anything is claimed
+        op, claimed = ledger.start_refund_attempt(
+            op.stripe_charge_id,
             tenant_id=tenant_id,
-            recorded_by=execution_actor,
+            decision_id=op.decision_id,
+            now=now_utc(),
+            stale_after=REFUND_ATTEMPT_STALE_AFTER,
+        )
+        if not claimed:
+            if op.state in ("completed", "failed"):  # finished meanwhile: answer as above
+                return run_refund_operation(op, tenant_id=tenant_id, runtime=runtime, requested_by=requested_by)
+            return None, op  # another request is calling Stripe for it
+
+        result: StripeRefundResult | None = None
+        try:
+            if op.attempts > 1:
+                # An earlier attempt may have created the refund: look for it before asking again.
+                result = gw.find_refund_for_decision(
+                    stripe_charge_id=op.stripe_charge_id, decision_id=op.decision_id
+                )
+            if result is None:
+                result = gw.execute_refund(
+                    stripe_charge_id=op.stripe_charge_id,
+                    amount_cents=op.amount_cents,
+                    decision_id=op.decision_id,
+                    ticket_id=op.ticket_id,
+                )
+        except StripeRequestRejected as exc:
+            outcome, error = "failed", str(exc)
+        except StripeGatewayError as exc:
+            outcome, error = "unknown", str(exc)
+        except Exception as exc:
+            ledger.finish_refund_attempt(
+                op.stripe_charge_id,
+                tenant_id=tenant_id,
+                attempt=op.attempts,
+                outcome="unknown",
+                error=f"internal error during the Stripe call: {type(exc).__name__}",
+                recorded_by=f"{STRIPE_EXECUTION_ACTOR_PREFIX}{requested_by}",
+                now=now_utc(),
+            )
+            raise
+        else:
+            executed = result.actual_stripe_status in ACTIVE_REFUND_STATUSES
+            outcome = "completed" if executed else "failed"
+            error = None if executed else f"Stripe reported refund {result.stripe_refund_id} as {result.actual_stripe_status}"
+
+        op, record = ledger.finish_refund_attempt(
+            op.stripe_charge_id,
+            tenant_id=tenant_id,
+            attempt=op.attempts,
+            outcome=outcome,
+            stripe_refund_id=result.stripe_refund_id if result is not None else None,
+            stripe_status=result.actual_stripe_status if result is not None else None,
+            error=error,
+            recorded_by=f"{STRIPE_EXECUTION_ACTOR_PREFIX}{requested_by}",
+            now=now_utc(),
+        )
+        if op.state == "completed":
+            return record or latest_refund_reconciliation(op.decision_id, tenant_id), op
+        if op.state == "failed":
+            raise refund_operation_error(op, f"Stripe refund execution failed: {op.last_error}")
+        if op.state == "unknown":
+            raise refund_operation_error(
+                op,
+                "Stripe refund outcome is unknown; repeat the same request to resume it with the same "
+                f"idempotency key: {op.last_error}",
+            )
+        return None, op  # a newer attempt took the operation over meanwhile
+
+    def decide_verified(
+        engine_input: EngineInput,
+        *,
+        tenant_id: str,
+        runtime: dict[str, Any],
+        policy: PolicyConfig,
+        requested_by: str,
+    ) -> tuple[EngineInput, EligibilityVerdict, ReconciliationRecord | None, RefundOperation | None]:
+        """Decide a build_verified_request() input and, in live mode, execute it: one refund per charge.
+
+        In live mode an approval takes the charge's refund operation in the same transaction
+        that records it. A ticket that already holds the charge gets its own decision back and
+        its refund carried on, never a second decision or refund.
+        """
+        live = runtime["execution_mode"] == "live"
+        for _ in range(2):
+            op = ledger.get_refund_operation(engine_input.stripe_charge_id, tenant_id=tenant_id)
+            if (
+                live
+                and op is not None
+                and op.ticket_id == engine_input.ticket_id
+                and engine_input.requester_match in REQUESTER_MATCHED
+            ):
+                original = ledger.get_verdict(op.decision_id, tenant_id=tenant_id)
+                if original is None:
+                    raise HTTPException(
+                        status_code=503, detail="ledger integrity failure: refund operation without its decision"
+                    )
+                reconciliation, op = run_refund_operation(
+                    op, tenant_id=tenant_id, runtime=runtime, requested_by=requested_by
+                )
+                return engine_input, original, reconciliation, op
+
+            facts = evaluator.with_charge_refund_operation(
+                engine_input, charge_refund_operation_fact(op, tenant_id)
+            )
+            verdict = evaluator.evaluate(facts, policy)
+            try:
+                stored, created = ledger.record_decision(
+                    facts,
+                    verdict,
+                    tenant_id=tenant_id,
+                    facts_source="stripe_verified",
+                    reserve_refund=live and verdict.verdict == "AUTO_APPROVE",
+                    now=now_utc(),
+                )
+            except RefundOperationConflict:
+                continue  # another decision took the charge first: decide again knowing that
+            except LedgerIntegrityError as exc:
+                raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
+            maybe_notify_escalation(
+                facts,
+                stored,
+                created=created,
+                tenant_id=tenant_id,
+                runtime=runtime,
+                facts_source="stripe_verified",
+            )
+            reconciliation, op = apply_execution_mode(
+                facts, stored, tenant_id=tenant_id, runtime=runtime, requested_by=requested_by
+            )
+            return facts, stored, reconciliation, op
+        raise HTTPException(
+            status_code=409, detail="the charge's refund operation changed while deciding; repeat the request"
         )
 
     def maybe_notify_escalation(
@@ -853,31 +1028,68 @@ def create_app(
             requester_customer_id=request.requester_customer_id,
             requester_email=request.requester_email,
         )
-        verdict = evaluator.evaluate(engine_input, effective_policy)
-        try:
-            stored, created = ledger.record_decision(
-                engine_input, verdict, tenant_id=tid, facts_source="stripe_verified"
-            )
-        except LedgerIntegrityError as exc:
-            raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
-
-        maybe_notify_escalation(
+        engine_input, stored, reconciliation, refund_operation = decide_verified(
             engine_input,
-            stored,
-            created=created,
             tenant_id=tid,
             runtime=runtime,
-            facts_source="stripe_verified",
-        )
-        reconciliation = apply_execution_mode(
-            engine_input, stored, tenant_id=tid, runtime=runtime, requested_by=principal.actor_id
+            policy=effective_policy,
+            requested_by=principal.actor_id,
         )
         return StripeEvaluationResponse(
             verdict=stored,
             execution_mode=runtime["execution_mode"],
             billing_context=billing if engine_input.requester_match in REQUESTER_MATCHED else None,
             reconciliation=reconciliation,
+            refund_operation=refund_operation,
         )
+
+    @app.get("/v1/refund-operations", response_model=list[RefundOperation])
+    def list_refund_operations_endpoint(
+        state: RefundOperationState | None = None,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+        principal: AuthenticatedPrincipal = Depends(require_roles("admin", "reviewer", "auditor")),
+    ) -> list[RefundOperation]:
+        """The tenant's refund operations (one per refunded charge), most recently changed first."""
+        ensure_tenant_registered(principal.tenant_id)
+        return ledger.list_refund_operations(tenant_id=principal.tenant_id, state=state, limit=limit)
+
+    @app.post("/v1/refund-operations/{stripe_charge_id}/resume", response_model=RefundOperationResumeResponse)
+    def resume_refund_operation_endpoint(
+        stripe_charge_id: str,
+        principal: AuthenticatedPrincipal = Depends(require_roles("admin")),
+    ) -> RefundOperationResumeResponse:
+        """Carry on a refund whose outcome is unknown or whose worker stopped (live mode only)."""
+        tid = principal.tenant_id
+        runtime = ensure_tenant_registered(tid)
+        op = ledger.get_refund_operation(stripe_charge_id, tenant_id=tid)
+        if op is None:
+            raise HTTPException(status_code=404, detail=f"no refund operation for charge '{stripe_charge_id}'")
+        if op.state == "failed":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Stripe refused this refund, so it is not retried automatically; resolve it in Stripe and "
+                    f"record the outcome with POST /v1/reconcile/{op.decision_id} ({op.last_error})"
+                ),
+            )
+        if op.state != "completed":
+            if runtime["execution_mode"] != "live":
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"refunds are executed only in live mode (tenant mode is '{runtime['execution_mode']}'); "
+                        "check the charge in Stripe and record the outcome with POST /v1/reconcile"
+                    ),
+                )
+            if not settings.require_auth:
+                raise HTTPException(
+                    status_code=503,
+                    detail="live refund execution is disabled while RENEWGATE_REQUIRE_AUTH=false",
+                )
+        reconciliation, op = run_refund_operation(
+            op, tenant_id=tid, runtime=runtime, requested_by=principal.actor_id
+        )
+        return RefundOperationResumeResponse(refund_operation=op, reconciliation=reconciliation)
 
     # ------------------------------------------------------------------ #
     # Stripe Webhooks (Default & Per-Tenant)
@@ -1128,6 +1340,8 @@ def create_app(
         runtime = ensure_tenant_registered(tid)
         effective_policy = active_policy_for_tenant(tid)
 
+        reconciliation: ReconciliationRecord | None = None
+        refund_operation: RefundOperation | None = None
         if request.lookup_from_stripe:
             engine_input, _billing = build_verified_request(
                 tenant_id=tid,
@@ -1139,6 +1353,13 @@ def create_app(
                 claimed_plan_tier=request.plan_tier,
                 requester_customer_id=request.customer_id,
                 requester_email=request.requester_email,
+            )
+            engine_input, stored, reconciliation, refund_operation = decide_verified(
+                engine_input,
+                tenant_id=tid,
+                runtime=runtime,
+                policy=effective_policy,
+                requested_by=principal.actor_id,
             )
             facts_verified = True
         else:
@@ -1168,34 +1389,25 @@ def create_app(
             resolved_req = maybe_resolve_stored_usage(full_request, tid)
             engine_input = evaluator.to_engine_input(resolved_req)
             facts_verified = False
-
-        verdict = evaluator.evaluate(engine_input, effective_policy, caller_supplied_facts=not facts_verified)
-        source: FactsSource = "stripe_verified" if facts_verified else "caller_supplied"
-        try:
-            stored, created = ledger.record_decision(
+            verdict = evaluator.evaluate(engine_input, effective_policy, caller_supplied_facts=True)
+            try:
+                stored, created = ledger.record_decision(
+                    engine_input,
+                    verdict,
+                    tenant_id=tid,
+                    facts_source="caller_supplied",
+                )
+            except LedgerIntegrityError as exc:
+                raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
+            maybe_notify_escalation(
                 engine_input,
-                verdict,
+                stored,
+                created=created,
                 tenant_id=tid,
-                facts_source=source,
+                runtime=runtime,
+                facts_source="caller_supplied",
             )
-        except LedgerIntegrityError as exc:
-            raise HTTPException(status_code=503, detail=f"ledger integrity failure: {exc}") from exc
 
-        maybe_notify_escalation(
-            engine_input,
-            stored,
-            created=created,
-            tenant_id=tid,
-            runtime=runtime,
-            facts_source=source,
-        )
-        reconciliation = (
-            apply_execution_mode(
-                engine_input, stored, tenant_id=tid, runtime=runtime, requested_by=principal.actor_id
-            )
-            if facts_verified
-            else None
-        )
         return build_helpdesk_response(
             provider=request.provider,
             ticket_id=request.ticket_id,
@@ -1206,6 +1418,7 @@ def create_app(
             execution_mode=runtime["execution_mode"],
             reconciliation=reconciliation,
             facts_verified=facts_verified,
+            refund_operation=refund_operation,
         )
 
     return app

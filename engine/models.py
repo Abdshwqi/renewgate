@@ -22,7 +22,9 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -46,6 +48,22 @@ FACTS_SOURCES: tuple[str, ...] = ("stripe_verified", "caller_supplied")
 # found it: matched on customer id or email, a mismatch, or no requester identity given.
 RequesterMatch = Literal["customer_id", "email", "mismatch", "not_provided"]
 REQUESTER_MATCHED: tuple[str, ...] = ("customer_id", "email")
+# RenewGate's own refund on a charge, as its refund-operation ledger shows it: created at
+# Stripe ('completed'), or reserved, in flight, refused or of unknown outcome ('unresolved').
+ChargeRefundOperation = Literal["completed", "unresolved"]
+# reserved: an approving decision holds the charge; submitted: the Stripe call is in flight;
+# completed: Stripe created the refund; failed: Stripe refused it or the refund failed (a
+# human takes over); unknown: no answer from Stripe, resumed later with the same idempotency key.
+RefundOperationState = Literal["reserved", "submitted", "completed", "failed", "unknown"]
+REFUND_OPERATION_STATES: tuple[str, ...] = ("reserved", "submitted", "completed", "failed", "unknown")
+REFUND_IDEMPOTENCY_KEY_PREFIX = "renewgate_"
+
+
+def refund_idempotency_key(decision_id: str) -> str:
+    """The Stripe Idempotency-Key of the refund a decision approves (one key per decision)."""
+    return f"{REFUND_IDEMPOTENCY_KEY_PREFIX}{decision_id}"
+
+
 MAX_EMAIL_LEN = 254
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -250,6 +268,18 @@ class EngineInput(BaseModel):
     # Server-set on the Stripe-verified path: did the requester match the invoice's customer?
     # Only the outcome is kept (no email reaches the ledger). None: not checked (advisory).
     requester_match: RequesterMatch | None = None
+    # Server-set on the Stripe-verified path from RenewGate's refund-operation ledger. None:
+    # RenewGate holds no refund operation on this charge.
+    charge_refund_operation: ChargeRefundOperation | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_refund_operation(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # Left out when None, so the serialized input (and so the decision id) of a charge
+        # with no refund operation is the same as before this fact existed.
+        data = handler(self)
+        if isinstance(data, dict) and "charge_refund_operation" in data and data["charge_refund_operation"] is None:
+            del data["charge_refund_operation"]
+        return data
 
     @model_validator(mode="after")
     def _require_utc(self) -> "EngineInput":
@@ -472,6 +502,31 @@ class ReconciliationRecord(ReconciliationRequest):
     # Authenticated actor that wrote the row (API key id, master key or system component).
     # reviewer_id above is the caller's self-reported label. None for pre-chain rows.
     recorded_by: str | None = None
+
+
+class RefundOperation(BaseModel):
+    """RenewGate's one refund per Stripe charge.
+
+    Reserved in the same transaction that records the approving decision, so a second
+    decision can never claim the charge; then carried to a known outcome with that
+    decision's idempotency key, however many times the call has to be resumed.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    stripe_charge_id: str
+    decision_id: str
+    ticket_id: str
+    amount_cents: int
+    currency: str
+    idempotency_key: str
+    state: RefundOperationState
+    attempts: int
+    stripe_refund_id: str | None = None
+    last_error: str | None = None
+    created_at: str
+    first_submitted_at: str | None = None
+    updated_at: str
 
 
 # --------------------------------------------------------------------------- #

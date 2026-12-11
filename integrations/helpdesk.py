@@ -19,6 +19,7 @@ from engine.models import (
     EligibilityVerdict,
     ExecutionMode,
     ReconciliationRecord,
+    RefundOperation,
     reject_caller_usage_fields,
     validate_requester_email,
 )
@@ -122,6 +123,8 @@ class HelpdeskActionResponse(BaseModel):
     verdict: EligibilityVerdict
     execution_mode: ExecutionMode
     reconciliation: ReconciliationRecord | None = None
+    # Live mode: the charge's refund operation (one RenewGate refund per charge) as it stands.
+    refund_operation: RefundOperation | None = None
     recommended_ticket_status: Literal["solved", "open"]
     suggested_tags: list[str]
     internal_note_markdown: str
@@ -139,6 +142,7 @@ def build_helpdesk_response(
     execution_mode: ExecutionMode,
     reconciliation: ReconciliationRecord | None,
     facts_verified: bool = True,
+    refund_operation: RefundOperation | None = None,
 ) -> HelpdeskActionResponse:
     """Format helpdesk artifacts.
 
@@ -148,6 +152,7 @@ def build_helpdesk_response(
     if not facts_verified:
         execution_mode = "decision_only"
         reconciliation = None
+        refund_operation = None
     triggered = [r for r in verdict.rule_results if r.triggered]
     tags = [
         f"renewgate:{_slug_tag(verdict.verdict)}",
@@ -207,6 +212,11 @@ def build_helpdesk_response(
             f"- **Stripe Execution:** `{reconciliation.actual_stripe_status}`"
             + (f" (`{reconciliation.stripe_refund_id}`)" if reconciliation.stripe_refund_id else "")
         )
+    if refund_operation and refund_operation.state != "completed":
+        note_lines.append(
+            f"- **Refund Operation:** `{refund_operation.state}` (attempts: {refund_operation.attempts}); "
+            "the refund is not confirmed yet, so the ticket stays open."
+        )
     if verdict.missing_signals:
         note_lines.append(f"- **Missing Signals:** `{', '.join(verdict.missing_signals)}`")
     if triggered:
@@ -222,6 +232,7 @@ def build_helpdesk_response(
         verdict=verdict,
         execution_mode=execution_mode,
         reconciliation=reconciliation,
+        refund_operation=refund_operation,
         recommended_ticket_status=recommended_status,
         suggested_tags=tags,
         internal_note_markdown="\n".join(note_lines),
