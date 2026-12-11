@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.config import ConfigurationError, Settings
 from app.landing import LANDING_PAGE_HTML
+from app.legal import PRIVACY_PAGE_HTML, TERMS_PAGE_HTML
 from app.rate_limit import SlidingWindowRateLimiter
 from engine import evaluator
 from engine.backtest import BacktestReport, run_backtest
@@ -567,6 +568,14 @@ def create_app(
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def landing_page() -> HTMLResponse:
         return HTMLResponse(content=LANDING_PAGE_HTML)
+
+    @app.get("/terms", response_class=HTMLResponse, include_in_schema=False)
+    def terms_page() -> HTMLResponse:
+        return HTMLResponse(content=TERMS_PAGE_HTML)
+
+    @app.get("/privacy", response_class=HTMLResponse, include_in_schema=False)
+    def privacy_page() -> HTMLResponse:
+        return HTMLResponse(content=PRIVACY_PAGE_HTML)
 
     @app.get("/healthz")
     def healthz() -> dict:

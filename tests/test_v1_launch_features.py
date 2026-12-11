@@ -65,6 +65,22 @@ def test_landing_page_is_public_bilingual_and_healthz_reports_v1(tmp_path: Path)
         assert "calcROI()" in html
         assert "toggleLang()" in html
         assert "العربية" in html
+        assert 'href="/terms"' in html
+        assert 'href="/privacy"' in html
+
+        terms = client.get("/terms")
+        assert terms.status_code == 200
+        assert "text/html" in terms.headers["content-type"]
+        assert "Limitation of Liability" in terms.text
+        assert "Abdulla S S Jalhoum" in terms.text
+        assert "سقف المسؤولية المالية" in terms.text
+
+        privacy = client.get("/privacy")
+        assert privacy.status_code == 200
+        assert "text/html" in privacy.headers["content-type"]
+        assert "Zero-PII" in privacy.text
+        assert "AES-256-GCM" in privacy.text
+        assert "سياسة الخصوصية" in privacy.text
 
         health = client.get("/healthz")
         assert health.status_code == 200

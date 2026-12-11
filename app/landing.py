@@ -260,18 +260,22 @@ LANDING_PAGE_HTML = """<!DOCTYPE html>
 
     <section class="card">
       <h3 style="margin-bottom: 10px;">
-        <span data-lang="en"> graduate Safely: CSV Backtest → Shadow Mode → Live Stripe + MCP</span>
+        <span data-lang="en">Graduate Safely: CSV Backtest → Shadow Mode → Live Stripe + MCP</span>
         <span data-lang="ar">اعتماد تدريجي آمن: اختبار CSV التاريخي ← وضع Shadow ← التنفيذ الحي وربط MCP</span>
       </h3>
       <pre>curl -X POST https://your-renewgate-host/v1/evaluate/stripe \\
   -H "X-API-Key: rg_live_acme_evaluator_key" \\
   -H "Content-Type: application/json" \\
-  -d '{"ticket_id": "zd_48291", "stripe_invoice_id": "in_1UlCt2CLre8qdQX4"}'</pre>
+  -d '{"ticket_id": "zd_48291", "stripe_invoice_id": "in_1UlCt2CLre8qdQX4", "requester_email": "customer@example.com"}'</pre>
     </section>
 
     <footer>
-      <span>RenewGate v1.0.0 · AES-256-GCM Encrypted Multi-Tenant Guardrail</span>
-      <span>PostgreSQL 16 &amp; SQLite Hash-Chained Audit Ledger · HMAC CFO Bundles</span>
+      <span>© 2026 Abdulla S S Jalhoum (RenewGate v1.0.0) · AES-256-GCM Multi-Tenant Guardrail</span>
+      <span>
+        <a href="/terms" style="color: var(--accent); text-decoration: none;">Terms of Service</a> ·
+        <a href="/privacy" style="color: var(--accent); text-decoration: none;">Privacy Policy</a> ·
+        <a href="/docs" style="color: var(--accent); text-decoration: none;">API Docs</a>
+      </span>
     </footer>
   </div>
 
